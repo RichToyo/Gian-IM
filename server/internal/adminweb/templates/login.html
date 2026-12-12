@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gian-IM Admin Sign In</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #e2e8f0; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 28px; width: 100%; max-width: 380px; box-shadow: 0 10px 30px rgba(0,0,0,0.35); }
+    h1 { margin: 0 0 8px; font-size: 20px; }
+    p.sub { margin: 0 0 20px; color: #94a3b8; font-size: 13px; }
+    label { display: block; font-size: 13px; margin-bottom: 6px; color: #cbd5e1; }
+    input[type=password] { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 14px; }
+    button { margin-top: 16px; width: 100%; padding: 10px; border: 0; border-radius: 6px; background: #2563eb; color: #fff; font-weight: 600; font-size: 14px; cursor: pointer; }
+    button:hover { background: #1d4ed8; }
+    .err { background: #450a0a; border: 1px solid #991b1b; color: #fecaca; padding: 10px; border-radius: 6px; font-size: 13px; margin-bottom: 14px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Gian-IM Server Admin</h1>
+    <p class="sub">Server-only enrollment &amp; device management console.</p>
+    {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
+    <form method="POST" action="/admin/login">
+      <label for="password">Admin Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+      <button type="submit">Sign In</button>
+    </form>
+  </div>
+</body>
+</html>

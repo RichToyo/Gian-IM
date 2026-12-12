@@ -1,0 +1,83 @@
+# Gian-IM
+
+Self-hosted, single-company instant messaging sync service for human employees and AI Bots collaborating in shared Channels, DMs, and 1-level Threads.
+
+Implements the **Gian-IM v0.1 Protocol Specification** ([protocol/PROTOCOL.md](protocol/PROTOCOL.md), [protocol/schema.sql](protocol/schema.sql), [protocol/sdk-ts-contract.ts](protocol/sdk-ts-contract.ts)).
+
+## Architecture
+
+- **Single-Company Deployment**: One Gian-IM server corresponds to one company (`members` unifies `human` and `bot` employees).
+- **MySQL 8.0 Storage**: `InnoDB` / `utf8mb4_0900_ai_ci` with embedded SQL migrations (`server/migrations/001_init.sql`) and a clean `store.Store` abstraction.
+- **Ed25519 Trusted Device Auth**: Every authenticated `/v1/*` REST call and `/v1/ws` WebSocket upgrade proves device possession via Ed25519 signatures over a 6-line canonical signing string (`X-Gian-Device-Id`, `X-Gian-Timestamp`, `X-Gian-Nonce`, `X-Gian-Signature`) with ±60s clock skew checks and 120s replay protection.
+- **Monotonic Event Log (`seq`)**: Append-only `events` table backing `GET /v1/events?after_seq=...` and `/v1/ws?after_seq=...` live + catch-up delivery filtered by each device's visibility set `V(D)`.
+- **Server-Only Admin Control Plane**: Enrollment code minting, device revocation, and member offboarding live exclusively on the server via `gian-im-admin` CLI and the optional embedded `/admin` web console.
+
+## Repository Layout
+
+```text
+.
+├── protocol/                  # Locked Gian-IM v0.1 contract (PROTOCOL.md, schema.sql, sdk-ts-contract.ts)
+├── docker-compose.yml         # MySQL 8.0 (with healthcheck) + gian-im-server
+└── server/                    # Go 1.26 module (github.com/RichToyo/Gian-IM/server)
+    ├── cmd/gian-im-server/    # Main HTTP + WebSocket + optional /admin server
+    ├── cmd/gian-im-admin/     # Server admin CLI sharing internal/admin.Service
+    ├── migrations/            # Embedded MySQL 8.0 DDL (001_init.sql)
+    └── internal/              # config, db, id, model, store, auth, ws, admin, adminweb, api
+```
+
+## Quickstart (Docker Compose)
+
+```bash
+docker compose up --build -d
+curl http://localhost:8080/healthz
+```
+
+### Minting a One-Time Enrollment Code via CLI
+
+```bash
+# Enroll a new human employee
+docker compose exec gian-im-server gian-im-admin enroll create \
+  --new-human --handle alice --name "Alice Chen" --ttl 15m
+
+# Add another device for an existing active human
+docker compose exec gian-im-server gian-im-admin enroll create \
+  --member mem_01... --ttl 15m
+
+# Manage codes, devices, and members
+docker compose exec gian-im-server gian-im-admin enroll list
+docker compose exec gian-im-server gian-im-admin devices list
+docker compose exec gian-im-server gian-im-admin devices revoke dev_01...
+docker compose exec gian-im-server gian-im-admin members list
+docker compose exec gian-im-server gian-im-admin members offboard mem_01...
+```
+
+### Enabling the Embedded `/admin` Web Console
+
+`/admin` is disabled by default (`GIAN_IM_ADMIN_WEB_ENABLED=false`, returning `404`). To enable it:
+
+```bash
+# Generate an Argon2id password hash
+go -C server run ./cmd/gian-im-admin hash-password --password 'replace-with-strong-secret'
+
+# Start with /admin enabled (server refuses to start if hash is missing or malformed)
+GIAN_IM_ADMIN_WEB_ENABLED=true \
+GIAN_IM_ADMIN_PASSWORD_HASH='$argon2id$...' \
+docker compose up -d
+```
+
+## Development & Tests
+
+```bash
+cd server
+
+# Static checks & build
+go vet ./...
+go build ./...
+
+# Full unit + in-process HTTP/WebSocket/Admin end-to-end suite with race detector
+go test -race -v ./...
+
+# Real MySQL 8.0 integration suite (applies migrations/001_init.sql and runs full E2E)
+GIAN_IM_TEST_MYSQL_DSN='gian_im:gian_im_dev_password@tcp(127.0.0.1:3306)/gian_im_test' \
+  go test -race -v ./internal/integration/...
+```

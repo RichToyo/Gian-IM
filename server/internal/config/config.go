@@ -1,0 +1,96 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	ListenAddr            string
+	MySQLDSN              string
+	AutoMigrate           bool
+	AdminWebEnabled       bool
+	AdminPasswordHash     string
+	CookieSecure          bool
+	EnrollRateLimitMax    int
+	EnrollRateLimitWindow time.Duration
+	AdminLoginMaxAttempts int
+	AdminLoginWindow      time.Duration
+	HeartbeatInterval     time.Duration
+	TrustProxyHeaders     bool
+}
+
+func LoadFromEnv() (*Config, error) {
+	cfg := &Config{
+		ListenAddr:            envString("GIAN_IM_LISTEN_ADDR", ":8080"),
+		MySQLDSN:              strings.TrimSpace(os.Getenv("GIAN_IM_MYSQL_DSN")),
+		AutoMigrate:           envBool("GIAN_IM_AUTO_MIGRATE", true),
+		AdminWebEnabled:       envBool("GIAN_IM_ADMIN_WEB_ENABLED", false),
+		AdminPasswordHash:     strings.TrimSpace(os.Getenv("GIAN_IM_ADMIN_PASSWORD_HASH")),
+		CookieSecure:          envBool("GIAN_IM_COOKIE_SECURE", false),
+		EnrollRateLimitMax:    envInt("GIAN_IM_ENROLL_RATE_LIMIT_MAX", 10),
+		EnrollRateLimitWindow: envDuration("GIAN_IM_ENROLL_RATE_LIMIT_WINDOW", 15*time.Minute),
+		AdminLoginMaxAttempts: envInt("GIAN_IM_ADMIN_LOGIN_MAX_ATTEMPTS", 5),
+		AdminLoginWindow:      envDuration("GIAN_IM_ADMIN_LOGIN_WINDOW", 15*time.Minute),
+		HeartbeatInterval:     envDuration("GIAN_IM_WS_HEARTBEAT_INTERVAL", 25*time.Second),
+		TrustProxyHeaders:     envBool("GIAN_IM_TRUST_PROXY_HEADERS", false),
+	}
+
+	if cfg.EnrollRateLimitMax <= 0 {
+		return nil, fmt.Errorf("GIAN_IM_ENROLL_RATE_LIMIT_MAX must be positive")
+	}
+	if cfg.AdminLoginMaxAttempts <= 0 {
+		return nil, fmt.Errorf("GIAN_IM_ADMIN_LOGIN_MAX_ATTEMPTS must be positive")
+	}
+	if cfg.HeartbeatInterval < time.Second {
+		return nil, fmt.Errorf("GIAN_IM_WS_HEARTBEAT_INTERVAL must be at least 1s")
+	}
+	return cfg, nil
+}
+
+func envString(key, def string) string {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	return v
+}
+
+func envBool(key string, def bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return def
+	}
+	return b
+}
+
+func envInt(key string, def int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func envDuration(key string, def time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return def
+	}
+	return d
+}

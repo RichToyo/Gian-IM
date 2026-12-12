@@ -1,0 +1,14 @@
+# Binaries
+/server/bin/
+gian-im-server
+gian-im-admin
+
+# Environment overrides
+.env
+.env.local
+
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

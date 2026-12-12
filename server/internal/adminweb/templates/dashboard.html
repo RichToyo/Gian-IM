@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gian-IM Admin Console</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
+    .wrap { max-width: 1080px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; border-bottom: 1px solid #334155; padding-bottom: 12px; }
+    h1 { margin: 0; font-size: 22px; }
+    h2 { margin: 0 0 12px; font-size: 16px; color: #f8fafc; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin-bottom: 24px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 18px; margin-bottom: 20px; }
+    label { display: block; font-size: 12px; color: #94a3b8; margin-top: 8px; margin-bottom: 4px; }
+    input, select { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 13px; }
+    button { padding: 7px 14px; border: 0; border-radius: 6px; background: #2563eb; color: #fff; font-weight: 600; font-size: 13px; cursor: pointer; }
+    button.danger { background: #dc2626; }
+    button.secondary { background: #475569; }
+    .mt { margin-top: 12px; }
+    .banner { padding: 14px; border-radius: 8px; margin-bottom: 18px; font-size: 14px; }
+    .banner.ok { background: #052e16; border: 1px solid #166534; color: #bbf7d0; }
+    .banner.err { background: #450a0a; border: 1px solid #991b1b; color: #fecaca; }
+    .code-box { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 18px; font-weight: 700; letter-spacing: 1px; background: #020617; padding: 10px 14px; border-radius: 6px; display: inline-block; margin-top: 8px; color: #38bdf8; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #334155; }
+    th { color: #94a3b8; font-weight: 600; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+    .badge.active { background: #064e3b; color: #6ee7b7; }
+    .badge.revoked, .badge.offboarded, .badge.expired { background: #450a0a; color: #fca5a5; }
+    .badge.consumed { background: #1e3a8a; color: #93c5fd; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Gian-IM Admin Console</h1>
+      <div style="font-size:12px;color:#94a3b8;">Enrollment codes, trusted devices, and company directory (no message content access)</div>
+    </div>
+    <form method="POST" action="/admin/logout">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <button type="submit" class="secondary">Sign Out</button>
+    </form>
+  </header>
+
+  {{if .Error}}
+  <div class="banner err">{{.Error}}</div>
+  {{end}}
+
+  {{if .PlaintextCode}}
+  <div class="banner ok">
+    <div><strong>One-time Enrollment Code Created</strong> (shown once; never stored in plaintext):</div>
+    <div class="code-box" id="generated-enrollment-code">{{.PlaintextCode}}</div>
+    <div style="margin-top:6px;font-size:12px;">Code ID: <span class="mono">{{.CreatedCodeID}}</span></div>
+  </div>
+  {{end}}
+
+  <div class="grid">
+    <div class="card">
+      <h2>Enroll New Human Member</h2>
+      <form method="POST" action="/admin/enroll/new-human">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <label for="handle">Handle (e.g. alice)</label>
+        <input id="handle" name="handle" required pattern="[a-z0-9][a-z0-9._-]{1,63}">
+        <label for="display_name">Display Name</label>
+        <input id="display_name" name="display_name" required maxlength="128">
+        <label for="ttl_new">TTL (default 15m, max 24h)</label>
+        <input id="ttl_new" name="ttl" value="15m">
+        <button type="submit" class="mt">Generate Enrollment Code</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>Add Device to Existing Human</h2>
+      <form method="POST" action="/admin/enroll/existing-human">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <label for="member_id">Active Human Member</label>
+        <select id="member_id" name="member_id" required>
+          <option value="">Select member...</option>
+          {{range .ActiveHumans}}
+          <option value="{{.ID}}">{{.DisplayName}} (@{{.Handle}} - {{.ID}})</option>
+          {{end}}
+        </select>
+        <label for="ttl_existing">TTL (default 15m, max 24h)</label>
+        <input id="ttl_existing" name="ttl" value="15m">
+        <button type="submit" class="mt">Generate Enrollment Code</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Enrollment Codes</h2>
+    <table>
+      <thead>
+        <tr><th>ID</th><th>Mode</th><th>Target</th><th>Issued By</th><th>Expires</th><th>Status</th><th>Action</th></tr>
+      </thead>
+      <tbody>
+        {{range .Codes}}
+        <tr>
+          <td class="mono">{{.ID}}</td>
+          <td>{{.Mode}}</td>
+          <td>{{if .NewHandle}}@{{.NewHandle}} ({{.NewDisplayName}}){{else if .TargetMemberID}}<span class="mono">{{.TargetMemberID}}</span>{{end}}</td>
+          <td>{{.IssuedBy}}</td>
+          <td class="mono">{{.ExpiresAt}}</td>
+          <td><span class="badge {{.Status}}">{{.Status}}</span></td>
+          <td>
+            {{if eq .Status "active"}}
+            <form method="POST" action="/admin/enroll/{{.ID}}/revoke" style="display:inline;">
+              <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+              <button type="submit" class="danger">Revoke</button>
+            </form>
+            {{end}}
+          </td>
+        </tr>
+        {{else}}
+        <tr><td colspan="7" style="color:#94a3b8;">No enrollment codes issued yet.</td></tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Trusted Devices</h2>
+    <table>
+      <thead>
+        <tr><th>Device ID</th><th>Member ID</th><th>Label</th><th>Platform</th><th>Status</th><th>Last Seen</th><th>Action</th></tr>
+      </thead>
+      <tbody>
+        {{range .Devices}}
+        <tr>
+          <td class="mono">{{.ID}}</td>
+          <td class="mono">{{.MemberID}}</td>
+          <td>{{.DeviceLabel}}</td>
+          <td>{{.Platform}}</td>
+          <td><span class="badge {{.Status}}">{{.Status}}</span></td>
+          <td class="mono">{{if .LastSeenAt}}{{.LastSeenAt}}{{else}}-{{end}}</td>
+          <td>
+            {{if eq .Status "active"}}
+            <form method="POST" action="/admin/devices/{{.ID}}/revoke" style="display:inline;">
+              <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+              <button type="submit" class="danger">Revoke</button>
+            </form>
+            {{end}}
+          </td>
+        </tr>
+        {{else}}
+        <tr><td colspan="7" style="color:#94a3b8;">No trusted devices enrolled yet.</td></tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Members (Humans &amp; Bots)</h2>
+    <table>
+      <thead>
+        <tr><th>Member ID</th><th>Kind</th><th>Handle</th><th>Display Name</th><th>Status</th><th>Host</th><th>Action</th></tr>
+      </thead>
+      <tbody>
+        {{range .Members}}
+        <tr>
+          <td class="mono">{{.ID}}</td>
+          <td>{{.Kind}}</td>
+          <td>@{{.Handle}}</td>
+          <td>{{.DisplayName}}</td>
+          <td><span class="badge {{.Status}}">{{.Status}}</span></td>
+          <td>{{if .HostLabel}}{{.HostLabel}}{{else}}-{{end}}</td>
+          <td>
+            {{if eq .Status "active"}}
+            <form method="POST" action="/admin/members/{{.ID}}/offboard" style="display:inline;">
+              <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+              <button type="submit" class="danger">Offboard</button>
+            </form>
+            {{end}}
+          </td>
+        </tr>
+        {{else}}
+        <tr><td colspan="7" style="color:#94a3b8;">No members yet.</td></tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+</div>
+</body>
+</html>
