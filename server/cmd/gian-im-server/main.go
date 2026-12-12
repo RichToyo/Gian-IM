@@ -1,0 +1,99 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/RichToyo/Gian-IM/server/internal/admin"
+	"github.com/RichToyo/Gian-IM/server/internal/adminweb"
+	"github.com/RichToyo/Gian-IM/server/internal/api"
+	"github.com/RichToyo/Gian-IM/server/internal/auth"
+	"github.com/RichToyo/Gian-IM/server/internal/config"
+	"github.com/RichToyo/Gian-IM/server/internal/db"
+	"github.com/RichToyo/Gian-IM/server/internal/store"
+	"github.com/RichToyo/Gian-IM/server/internal/ws"
+)
+
+func main() {
+	cfg, err := config.LoadFromEnv()
+	if err != nil {
+		log.Fatalf("config error: %v", err)
+	}
+
+	// Fail fast on malformed /admin password hash before touching DB.
+	if cfg.AdminWebEnabled {
+		if err := adminweb.ValidatePasswordHash(cfg.AdminPasswordHash); err != nil {
+			log.Fatalf("startup refused: %v", err)
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	sqlDB, err := db.Open(ctx, cfg.MySQLDSN)
+	if err != nil {
+		log.Fatalf("database connection failed: %v", err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+
+	if cfg.AutoMigrate {
+		if err := db.Migrate(ctx, sqlDB); err != nil {
+			log.Fatalf("database migration failed: %v", err)
+		}
+		log.Printf("gian-im-server: database migrations verified")
+	}
+
+	st := store.NewMySQLStore(sqlDB)
+	hub := ws.NewHub(st, cfg.HeartbeatInterval)
+	verifier := auth.NewVerifier(st)
+	adminSvc := admin.NewService(st, hub)
+
+	apiSrv := api.NewServer(st, verifier, hub, api.Options{
+		EnrollRateLimitMax:    cfg.EnrollRateLimitMax,
+		EnrollRateLimitWindow: cfg.EnrollRateLimitWindow,
+		TrustProxyHeaders:     cfg.TrustProxyHeaders,
+	})
+
+	adminWebHandler, err := adminweb.New(adminSvc, adminweb.Options{
+		Enabled:           cfg.AdminWebEnabled,
+		PasswordHash:      cfg.AdminPasswordHash,
+		CookieSecure:      cfg.CookieSecure,
+		LoginMaxAttempts:  cfg.AdminLoginMaxAttempts,
+		LoginWindow:       cfg.AdminLoginWindow,
+		TrustProxyHeaders: cfg.TrustProxyHeaders,
+	})
+	if err != nil {
+		log.Fatalf("admin web initialization failed: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	apiSrv.RegisterRoutes(mux)
+	adminWebHandler.RegisterRoutes(mux)
+
+	httpServer := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		log.Printf("gian-im-server v0.1.0 listening on %s (admin_web=%v)", cfg.ListenAddr, cfg.AdminWebEnabled)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("http server error: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Printf("gian-im-server: shutting down...")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		log.Printf("shutdown error: %v", err)
+	}
+}

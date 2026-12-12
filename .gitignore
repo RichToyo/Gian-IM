@@ -1,7 +1,7 @@
 # Binaries
 /server/bin/
-gian-im-server
-gian-im-admin
+/server/gian-im-server
+/server/gian-im-admin
 
 # Environment overrides
 .env
