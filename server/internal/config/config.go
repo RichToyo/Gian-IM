@@ -10,6 +10,7 @@ import (
 
 type Config struct {
 	ListenAddr            string
+	StoreBackend          string
 	MySQLDSN              string
 	AutoMigrate           bool
 	AdminWebEnabled       bool
@@ -26,6 +27,7 @@ type Config struct {
 func LoadFromEnv() (*Config, error) {
 	cfg := &Config{
 		ListenAddr:            envString("GIAN_IM_LISTEN_ADDR", ":8080"),
+		StoreBackend:          strings.ToLower(envString("GIAN_IM_STORE", "mysql")),
 		MySQLDSN:              strings.TrimSpace(os.Getenv("GIAN_IM_MYSQL_DSN")),
 		AutoMigrate:           envBool("GIAN_IM_AUTO_MIGRATE", true),
 		AdminWebEnabled:       envBool("GIAN_IM_ADMIN_WEB_ENABLED", false),
@@ -39,6 +41,9 @@ func LoadFromEnv() (*Config, error) {
 		TrustProxyHeaders:     envBool("GIAN_IM_TRUST_PROXY_HEADERS", false),
 	}
 
+	if cfg.StoreBackend != "mysql" && cfg.StoreBackend != "memory" {
+		return nil, fmt.Errorf("GIAN_IM_STORE must be 'mysql' or 'memory'")
+	}
 	if cfg.EnrollRateLimitMax <= 0 {
 		return nil, fmt.Errorf("GIAN_IM_ENROLL_RATE_LIMIT_MAX must be positive")
 	}

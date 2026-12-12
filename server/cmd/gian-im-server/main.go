@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -36,20 +37,26 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	sqlDB, err := db.Open(ctx, cfg.MySQLDSN)
-	if err != nil {
-		log.Fatalf("database connection failed: %v", err)
-	}
-	defer func() { _ = sqlDB.Close() }()
-
-	if cfg.AutoMigrate {
-		if err := db.Migrate(ctx, sqlDB); err != nil {
-			log.Fatalf("database migration failed: %v", err)
+	var st store.Store
+	switch cfg.StoreBackend {
+	case "memory":
+		st = store.NewMemoryStore()
+		log.Printf("gian-im-server: using in-memory store (non-persistent mode)")
+	default:
+		sqlDB, err := db.Open(ctx, cfg.MySQLDSN)
+		if err != nil {
+			log.Fatalf("database connection failed: %v", err)
 		}
-		log.Printf("gian-im-server: database migrations verified")
-	}
+		defer func() { _ = sqlDB.Close() }()
 
-	st := store.NewMySQLStore(sqlDB)
+		if cfg.AutoMigrate {
+			if err := db.Migrate(ctx, sqlDB); err != nil {
+				log.Fatalf("database migration failed: %v", err)
+			}
+			log.Printf("gian-im-server: database migrations verified")
+		}
+		st = store.NewMySQLStore(sqlDB)
+	}
 	hub := ws.NewHub(st, cfg.HeartbeatInterval)
 	verifier := auth.NewVerifier(st)
 	adminSvc := admin.NewService(st, hub)
@@ -76,15 +83,20 @@ func main() {
 	apiSrv.RegisterRoutes(mux)
 	adminWebHandler.RegisterRoutes(mux)
 
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		log.Fatalf("listen error: %v", err)
+	}
+
 	httpServer := &http.Server{
-		Addr:              cfg.ListenAddr,
+		Addr:              ln.Addr().String(),
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	go func() {
-		log.Printf("gian-im-server v0.1.0 listening on %s (admin_web=%v)", cfg.ListenAddr, cfg.AdminWebEnabled)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("gian-im-server v0.1.0 listening on %s (store=%s admin_web=%v)", ln.Addr().String(), cfg.StoreBackend, cfg.AdminWebEnabled)
+		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)
 		}
 	}()

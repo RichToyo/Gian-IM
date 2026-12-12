@@ -1,0 +1,34 @@
+{
+  "name": "@gian/im-client",
+  "version": "0.1.0",
+  "description": "Headless TypeScript SDK and Local-First Dual-Channel Engine for Gian-IM v0.1",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.test.json --noEmit --strict",
+    "build": "tsc -p tsconfig.json",
+    "build:test": "tsc -p tsconfig.test.json",
+    "clean": "rm -rf dist dist-test",
+    "test:unit": "npm run build:test && node --test dist-test/test/crypto.test.js dist-test/test/ws-client.test.js dist-test/test/local-first.test.js",
+    "test:e2e": "npm run build:test && node --test dist-test/test/e2e-go-server.test.js",
+    "test": "npm run build:test && node --test dist-test/test/*.test.js"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.3"
+  }
+}

@@ -3,6 +3,12 @@
 /server/gian-im-server
 /server/gian-im-admin
 
+# TypeScript SDK build & dependencies
+/sdk/ts/node_modules/
+/sdk/ts/dist/
+/sdk/ts/dist-test/
+*.tsbuildinfo
+
 # Environment overrides
 .env
 .env.local
