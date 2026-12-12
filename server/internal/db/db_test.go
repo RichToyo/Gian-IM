@@ -44,4 +44,13 @@ func TestEmbeddedMigrationMatchesProtocolSchema(t *testing.T) {
 	if createCount != 8 || alterCount != 2 {
 		t.Fatalf("expected 8 CREATE TABLE and 2 ALTER TABLE statements, got %d CREATE and %d ALTER", createCount, alterCount)
 	}
+
+	m2, err := migrations.FS.ReadFile("002_idempotency_keys.sql")
+	if err != nil {
+		t.Fatalf("read embedded 002_idempotency_keys.sql: %v", err)
+	}
+	m2Stmts := SplitSQLStatements(string(m2))
+	if len(m2Stmts) != 1 || !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(m2Stmts[0])), "CREATE TABLE IDEMPOTENCY_KEYS") {
+		t.Fatalf("expected 1 CREATE TABLE idempotency_keys statement in 002_idempotency_keys.sql, got %d", len(m2Stmts))
+	}
 }

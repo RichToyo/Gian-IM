@@ -66,6 +66,7 @@ func TestE2E_MySQL8(t *testing.T) {
 func resetMySQLSchema(t *testing.T, ctx context.Context, sqlDB *sql.DB) {
 	t.Helper()
 	tables := []string{
+		"idempotency_keys",
 		"events",
 		"read_cursors",
 		"messages",
@@ -102,6 +103,10 @@ type testClient struct {
 }
 
 func (c *testClient) doSigned(method, path string, payload any) (*http.Response, []byte) {
+	return c.doSignedWithHeaders(method, path, payload, nil)
+}
+
+func (c *testClient) doSignedWithHeaders(method, path string, payload any, extraHeaders map[string]string) (*http.Response, []byte) {
 	c.t.Helper()
 	var body []byte
 	var err error
@@ -117,6 +122,9 @@ func (c *testClient) doSigned(method, path string, payload any) (*http.Response,
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
 	}
 	if err := auth.SignRequest(req, c.deviceID, c.privKey, body, time.Now().UTC()); err != nil {
 		c.t.Fatalf("sign request: %v", err)
@@ -427,13 +435,15 @@ func runFullProtocolSuite(t *testing.T, st store.Store) {
 	// -------------------------------------------------------------------------
 	// 4. Bot onboarding, channels, DMs, mentions, 1-level threads, as_bot_id, read cursors
 	// -------------------------------------------------------------------------
-	// Alice onboards reviewer-bot
-	resp, raw = alice.doSigned(http.MethodPost, "/v1/bots", map[string]any{
+	// Alice onboards reviewer-bot with Idempotency-Key (and replays it cleanly)
+	botPayload := map[string]any{
 		"handle":       "reviewer-bot",
 		"display_name": "Code Reviewer",
 		"host_label":   "Mac mini",
 		"metadata":     map[string]any{"local_bot_id": "bot_1"},
-	})
+	}
+	botIdempHdr := map[string]string{api.HeaderIdempotencyKey: "e2e-onboard-reviewer-bot"}
+	resp, raw = alice.doSignedWithHeaders(http.MethodPost, "/v1/bots", botPayload, botIdempHdr)
 	mustStatus(t, resp, raw, http.StatusCreated)
 	var botResp struct {
 		Bot model.Member `json:"bot"`
@@ -444,7 +454,21 @@ func runFullProtocolSuite(t *testing.T, st store.Store) {
 		t.Fatalf("unexpected bot: %+v", botResp.Bot)
 	}
 
-	// Duplicate bot handle -> 409 HANDLE_ALREADY_TAKEN
+	// Replaying the same Idempotency-Key returns 200 OK + same bot without creating duplicates
+	resp, raw = alice.doSignedWithHeaders(http.MethodPost, "/v1/bots", botPayload, botIdempHdr)
+	mustStatus(t, resp, raw, http.StatusOK)
+	if resp.Header.Get(api.HeaderIdempotentReplay) != "true" {
+		t.Fatalf("expected X-Idempotent-Replayed=true on bot replay")
+	}
+	var botReplay struct {
+		Bot model.Member `json:"bot"`
+	}
+	_ = json.Unmarshal(raw, &botReplay)
+	if botReplay.Bot.ID != botID {
+		t.Fatalf("bot replay returned different id: %s vs %s", botReplay.Bot.ID, botID)
+	}
+
+	// Duplicate bot handle without Idempotency-Key -> 409 HANDLE_ALREADY_TAKEN
 	resp, raw = alice.doSigned(http.MethodPost, "/v1/bots", map[string]any{
 		"handle":       "reviewer-bot",
 		"display_name": "Dup",
@@ -454,18 +478,30 @@ func runFullProtocolSuite(t *testing.T, st store.Store) {
 		t.Fatalf("expected HANDLE_ALREADY_TAKEN, got %s", raw)
 	}
 
-	// Alice creates #engineering with Bob and reviewer-bot
-	resp, raw = alice.doSigned(http.MethodPost, "/v1/conversations", map[string]any{
+	// Alice creates #engineering with Bob and reviewer-bot (with Idempotency-Key replay check)
+	chanPayload := map[string]any{
 		"name":       "engineering",
 		"topic":      "Release 0.8",
 		"member_ids": []string{bob.memberID, botID},
-	})
+	}
+	chanIdempHdr := map[string]string{api.HeaderIdempotencyKey: "e2e-create-engineering"}
+	resp, raw = alice.doSignedWithHeaders(http.MethodPost, "/v1/conversations", chanPayload, chanIdempHdr)
 	mustStatus(t, resp, raw, http.StatusCreated)
 	var convResp struct {
 		Conversation model.Conversation `json:"conversation"`
 	}
 	_ = json.Unmarshal(raw, &convResp)
 	chanID := convResp.Conversation.ID
+
+	resp, raw = alice.doSignedWithHeaders(http.MethodPost, "/v1/conversations", chanPayload, chanIdempHdr)
+	mustStatus(t, resp, raw, http.StatusOK)
+	var convReplay struct {
+		Conversation model.Conversation `json:"conversation"`
+	}
+	_ = json.Unmarshal(raw, &convReplay)
+	if convReplay.Conversation.ID != chanID {
+		t.Fatalf("channel replay returned different id: %s vs %s", convReplay.Conversation.ID, chanID)
+	}
 
 	// Carol is NOT a member -> 403 NOT_CONVERSATION_MEMBER
 	resp, raw = carol.doSigned(http.MethodGet, "/v1/conversations/"+chanID, nil)
@@ -858,5 +894,189 @@ func runFullProtocolSuite(t *testing.T, st store.Store) {
 	mustStatus(t, resp, raw, http.StatusUnauthorized)
 	if decodeErrorCode(t, raw) != model.CodeAuthDeviceRevoked {
 		t.Fatalf("expected AUTH_DEVICE_REVOKED after human offboard, got %s", raw)
+	}
+}
+
+func TestLongOfflineGapCatchUp(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	hub := ws.NewHub(st, 5*time.Second)
+	verifier := auth.NewVerifier(st)
+	adminSvc := admin.NewService(st, hub)
+	apiSrv := api.NewServer(st, verifier, hub, api.Options{EnrollRateLimitMax: 100})
+
+	mux := http.NewServeMux()
+	apiSrv.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	enrollClient := func(handle, name string) *testClient {
+		_, plain, err := adminSvc.CreateNewHumanEnrollmentCode(ctx, handle, name, 15*time.Minute, "cli")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+		payload, _ := json.Marshal(map[string]any{
+			"enrollment_code": plain,
+			"public_key":      base64.RawURLEncoding.EncodeToString(pub),
+			"device_label":    handle + " host",
+			"platform":        "macos",
+		})
+		resp, err := http.Post(ts.URL+"/v1/enroll", "application/json", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		mustStatus(t, resp, raw, http.StatusCreated)
+		var out struct {
+			DeviceID string `json:"device_id"`
+			MemberID string `json:"member_id"`
+		}
+		_ = json.Unmarshal(raw, &out)
+		return &testClient{
+			t:        t,
+			baseURL:  ts.URL,
+			http:     &http.Client{Timeout: 10 * time.Second},
+			deviceID: out.DeviceID,
+			memberID: out.MemberID,
+			pubKey:   base64.RawURLEncoding.EncodeToString(pub),
+			privKey:  priv,
+		}
+	}
+
+	alice := enrollClient("alice", "Alice")
+	bob := enrollClient("bob", "Bob")
+
+	// Create channel with Alice & Bob
+	resp, raw := alice.doSigned(http.MethodPost, "/v1/conversations", map[string]any{
+		"name":       "long-offline-gap",
+		"member_ids": []string{bob.memberID},
+	})
+	mustStatus(t, resp, raw, http.StatusCreated)
+	var convOut struct {
+		Conversation model.Conversation `json:"conversation"`
+	}
+	_ = json.Unmarshal(raw, &convOut)
+	chanID := convOut.Conversation.ID
+
+	baselineSeq, err := st.LatestSeq(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Bob is offline while Alice sends 620 messages (> ws.MaxInlineReplay = 500)
+	const offlineCount = 620
+	expectedIDs := make([]string, 0, offlineCount+5)
+	for i := 1; i <= offlineCount; i++ {
+		msg, _, _, err := st.SendMessage(ctx, store.SendMessageInput{
+			ConversationID: chanID,
+			SenderMemberID: alice.memberID,
+			SenderDeviceID: alice.deviceID,
+			ClientMsgID:    fmt.Sprintf("gap-msg-%04d", i),
+			Body:           fmt.Sprintf("Offline msg %d", i),
+		})
+		if err != nil {
+			t.Fatalf("seed offline msg %d: %v", i, err)
+		}
+		expectedIDs = append(expectedIDs, msg.ID)
+	}
+
+	// Bob reconnects with ?after_seq=baselineSeq -> expects 500 inline events + replay.complete(has_more=true)
+	bobWS, _, err := bob.dialWS(fmt.Sprintf("/v1/ws?after_seq=%d", baselineSeq))
+	if err != nil {
+		t.Fatalf("bob ws dial: %v", err)
+	}
+	defer func() { _ = bobWS.Close() }()
+
+	if hello := readWSFrame(t, bobWS); hello["type"] != "hello" {
+		t.Fatalf("expected hello frame, got %v", hello)
+	}
+
+	collectedBySeq := make(map[uint64]string)
+	var throughSeq uint64
+	var inlineCount int
+	for {
+		f := readWSFrame(t, bobWS)
+		if f["type"] == "replay.complete" {
+			if !f["has_more"].(bool) {
+				t.Fatalf("expected has_more=true when %d events > MaxInlineReplay(%d)", offlineCount, ws.MaxInlineReplay)
+			}
+			throughSeq = uint64(f["through_seq"].(float64))
+			break
+		}
+		seq := uint64(f["seq"].(float64))
+		if _, dup := collectedBySeq[seq]; dup {
+			t.Fatalf("duplicate seq %d during inline replay", seq)
+		}
+		payload := f["payload"].(map[string]any)
+		msg := payload["message"].(map[string]any)
+		collectedBySeq[seq] = msg["id"].(string)
+		inlineCount++
+	}
+	if inlineCount != ws.MaxInlineReplay {
+		t.Fatalf("expected exactly %d inline replayed events, got %d", ws.MaxInlineReplay, inlineCount)
+	}
+
+	// While Bob pages GET /v1/events for the remaining 120 offline events, Alice sends 5 live messages!
+	for i := 1; i <= 5; i++ {
+		resp, raw = alice.doSigned(http.MethodPost, "/v1/conversations/"+chanID+"/messages", map[string]any{
+			"client_msg_id": fmt.Sprintf("live-msg-%d", i),
+			"body":          fmt.Sprintf("Live msg %d", i),
+		})
+		mustStatus(t, resp, raw, http.StatusCreated)
+		var out struct {
+			Message model.Message `json:"message"`
+		}
+		_ = json.Unmarshal(raw, &out)
+		expectedIDs = append(expectedIDs, out.Message.ID)
+	}
+
+	// Bob catches up the remaining gap via HTTP GET /v1/events?after_seq=<throughSeq>&limit=50
+	cursor := throughSeq
+	for {
+		resp, raw = bob.doSigned(http.MethodGet, fmt.Sprintf("/v1/events?after_seq=%d&limit=50", cursor), nil)
+		mustStatus(t, resp, raw, http.StatusOK)
+		var page struct {
+			Events    []model.Event `json:"events"`
+			NextSeq   uint64        `json:"next_seq"`
+			LatestSeq uint64        `json:"latest_seq"`
+			HasMore   bool          `json:"has_more"`
+		}
+		_ = json.Unmarshal(raw, &page)
+		for _, ev := range page.Events {
+			if ev.Type == model.EventMessageCreated {
+				var p model.MessageCreatedPayload
+				_ = json.Unmarshal(ev.Payload, &p)
+				collectedBySeq[ev.Seq] = p.Message.ID
+			}
+		}
+		cursor = page.NextSeq
+		if !page.HasMore {
+			break
+		}
+	}
+
+	// Drain the 5 live WS frames and confirm deduplication by seq
+	for i := 0; i < 5; i++ {
+		f := readWSFrame(t, bobWS)
+		if f["type"] != "message.created" {
+			t.Fatalf("expected live message.created, got %v", f)
+		}
+		seq := uint64(f["seq"].(float64))
+		payload := f["payload"].(map[string]any)
+		msg := payload["message"].(map[string]any)
+		collectedBySeq[seq] = msg["id"].(string)
+	}
+
+	// Verify exact gapless, duplicate-free reconciliation of all 625 messages
+	if len(collectedBySeq) != len(expectedIDs) {
+		t.Fatalf("expected %d unique reconciled messages, got %d", len(expectedIDs), len(collectedBySeq))
+	}
+	for i, wantID := range expectedIDs {
+		seq := baselineSeq + uint64(i+1)
+		if gotID := collectedBySeq[seq]; gotID != wantID {
+			t.Fatalf("seq %d: want msg %s, got %s", seq, wantID, gotID)
+		}
 	}
 }

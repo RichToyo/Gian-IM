@@ -1635,6 +1635,49 @@ func (s *MySQLStore) IsEventVisibleToDevice(ctx context.Context, deviceID string
 	return true, nil
 }
 
+func (s *MySQLStore) GetIdempotencyRecord(ctx context.Context, deviceID, method, path, key string) (*IdempotencyRecord, error) {
+	var (
+		rec  IdempotencyRecord
+		body string
+	)
+	err := s.db.QueryRowContext(ctx, `
+SELECT device_id, method, path, idempotency_key, request_hash, status_code, response_body, created_at, expires_at
+FROM idempotency_keys
+WHERE device_id = ? AND method = ? AND path = ? AND idempotency_key = ? AND expires_at > ?`,
+		deviceID, method, path, key, time.Now().UTC().Truncate(time.Millisecond),
+	).Scan(&rec.DeviceID, &rec.Method, &rec.Path, &rec.IdempotencyKey, &rec.RequestHash, &rec.StatusCode, &body, &rec.CreatedAt, &rec.ExpiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, wrapDBErr(err)
+	}
+	rec.ResponseBody = []byte(body)
+	return &rec, nil
+}
+
+func (s *MySQLStore) SaveIdempotencyRecord(ctx context.Context, rec IdempotencyRecord) error {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	exp := rec.ExpiresAt.UTC().Truncate(time.Millisecond)
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO idempotency_keys
+  (device_id, method, path, idempotency_key, request_hash, status_code, response_body, created_at, expires_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON DUPLICATE KEY UPDATE
+  request_hash = IF(expires_at <= VALUES(created_at), VALUES(request_hash), request_hash),
+  status_code = IF(expires_at <= VALUES(created_at), VALUES(status_code), status_code),
+  response_body = IF(expires_at <= VALUES(created_at), VALUES(response_body), response_body),
+  created_at = IF(expires_at <= VALUES(created_at), VALUES(created_at), created_at),
+  expires_at = IF(expires_at <= VALUES(created_at), VALUES(expires_at), expires_at)`,
+		rec.DeviceID, rec.Method, rec.Path, rec.IdempotencyKey,
+		rec.RequestHash, rec.StatusCode, string(rec.ResponseBody), now, exp,
+	)
+	if err != nil {
+		return wrapDBErr(err)
+	}
+	return nil
+}
+
 // --- SQL helper functions ---
 
 const selectMemberSQL = `

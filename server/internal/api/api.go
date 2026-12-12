@@ -28,6 +28,7 @@ type Server struct {
 	verifier      *auth.Verifier
 	hub           *ws.Hub
 	enrollLimiter *SlidingWindowLimiter
+	idempLocks    *idempotencyLocks
 	trustProxy    bool
 }
 
@@ -45,6 +46,7 @@ func NewServer(s store.Store, verifier *auth.Verifier, hub *ws.Hub, opts Options
 		verifier:      verifier,
 		hub:           hub,
 		enrollLimiter: NewSlidingWindowLimiter(maxHits, win),
+		idempLocks:    newIdempotencyLocks(),
 		trustProxy:    opts.TrustProxyHeaders,
 	}
 }
@@ -53,6 +55,9 @@ func NewServer(s store.Store, verifier *auth.Verifier, hub *ws.Hub, opts Options
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	authed := func(h http.HandlerFunc) http.Handler {
 		return s.verifier.Middleware(WriteError, h)
+	}
+	authedIdemp := func(h http.HandlerFunc) http.Handler {
+		return s.verifier.Middleware(WriteError, s.withIdempotency(h))
 	}
 
 	// 1. Health
@@ -65,16 +70,16 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/members", authed(s.handleListMembers))
 
 	// 5-6. Hosted Bot Lifecycle
-	mux.Handle("POST /v1/bots", authed(s.handleOnboardBot))
+	mux.Handle("POST /v1/bots", authedIdemp(s.handleOnboardBot))
 	mux.Handle("DELETE /v1/bots/{botId}", authed(s.handleOffboardBot))
 
 	// 7-13. Conversations & Membership
 	mux.Handle("GET /v1/conversations", authed(s.handleListConversations))
-	mux.Handle("POST /v1/conversations", authed(s.handleCreateChannel))
-	mux.Handle("POST /v1/conversations/dm", authed(s.handleGetOrCreateDM))
+	mux.Handle("POST /v1/conversations", authedIdemp(s.handleCreateChannel))
+	mux.Handle("POST /v1/conversations/dm", authedIdemp(s.handleGetOrCreateDM))
 	mux.Handle("GET /v1/conversations/{id}", authed(s.handleGetConversation))
 	mux.Handle("PATCH /v1/conversations/{id}", authed(s.handleUpdateConversation))
-	mux.Handle("POST /v1/conversations/{id}/members", authed(s.handleAddConversationMembers))
+	mux.Handle("POST /v1/conversations/{id}/members", authedIdemp(s.handleAddConversationMembers))
 	mux.Handle("DELETE /v1/conversations/{id}/members/{memberId}", authed(s.handleRemoveConversationMember))
 
 	// 14-16. Messages & Read Cursors

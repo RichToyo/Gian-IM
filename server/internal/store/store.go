@@ -127,6 +127,18 @@ type ListEventsResult struct {
 	HasMore   bool
 }
 
+type IdempotencyRecord struct {
+	DeviceID       string
+	Method         string
+	Path           string
+	IdempotencyKey string
+	RequestHash    string
+	StatusCode     int
+	ResponseBody   []byte
+	CreatedAt      time.Time
+	ExpiresAt      time.Time
+}
+
 // Store abstracts all persistence operations for MySQL 8.0 and in-memory testing.
 type Store interface {
 	Ping(ctx context.Context) error
@@ -170,4 +182,8 @@ type Store interface {
 	// Events & Visibility
 	ListVisibleEvents(ctx context.Context, visibilityMemberIDs []string, afterSeq uint64, limit int) (*ListEventsResult, error)
 	IsEventVisibleToDevice(ctx context.Context, deviceID string, ev model.Event) (bool, error)
+
+	// Optional HTTP Idempotency-Key persistence for local-first outbox replay
+	GetIdempotencyRecord(ctx context.Context, deviceID, method, path, key string) (*IdempotencyRecord, error)
+	SaveIdempotencyRecord(ctx context.Context, rec IdempotencyRecord) error
 }

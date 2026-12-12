@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -179,5 +180,133 @@ func TestMessagePaginationAndEventGapAdvancement(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &evPage)
 	if len(evPage.Events) != 0 || evPage.HasMore || evPage.NextSeq != evPage.LatestSeq || evPage.LatestSeq < 8 {
 		t.Fatalf("expected filtered gap advancement to latest_seq: %+v", evPage)
+	}
+}
+
+func TestIdempotencyKeyOutboxReplay(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	adminSvc := admin.NewService(st, nil)
+	verifier := auth.NewVerifier(st)
+	srv := NewServer(st, verifier, nil, Options{EnrollRateLimitMax: 100})
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+
+	_, plain, err := adminSvc.CreateNewHumanEnrollmentCode(ctx, "alice", "Alice", 15*time.Minute, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	enrollBody, _ := json.Marshal(map[string]any{
+		"enrollment_code": plain,
+		"public_key":      base64.RawURLEncoding.EncodeToString(pub),
+		"device_label":    "Mac mini",
+		"platform":        "macos",
+	})
+	enrollRec := httptest.NewRecorder()
+	mux.ServeHTTP(enrollRec, httptest.NewRequest(http.MethodPost, "/v1/enroll", bytes.NewReader(enrollBody)))
+	var enrolled struct {
+		DeviceID string `json:"device_id"`
+		MemberID string `json:"member_id"`
+	}
+	_ = json.Unmarshal(enrollRec.Body.Bytes(), &enrolled)
+
+	doSignedWithIdemp := func(method, target, idempKey string, payload any) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(payload)
+		req := httptest.NewRequest(method, target, bytes.NewReader(body))
+		if idempKey != "" {
+			req.Header.Set(HeaderIdempotencyKey, idempKey)
+		}
+		_ = auth.SignRequest(req, enrolled.DeviceID, priv, body, time.Now().UTC())
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Malformed Idempotency-Key -> 400 INVALID_ARGUMENT
+	rec := doSignedWithIdemp(http.MethodPost, "/v1/bots", "bad key with spaces!", map[string]any{"handle": "b1", "display_name": "B1"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed Idempotency-Key: want 400, got %d", rec.Code)
+	}
+
+	// 2. Failed 4xx request with Idempotency-Key is NOT cached
+	rec = doSignedWithIdemp(http.MethodPost, "/v1/bots", "outbox-bot-1", map[string]any{"handle": "INVALID_UPPER", "display_name": "B1"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid handle: want 400, got %d", rec.Code)
+	}
+
+	// Retrying same key with valid payload now succeeds (201)
+	botPayload := map[string]any{"handle": "local-bot", "display_name": "Local Bot"}
+	rec = doSignedWithIdemp(http.MethodPost, "/v1/bots", "outbox-bot-1", botPayload)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("first valid bot onboard: want 201, got %d %s", rec.Code, rec.Body.String())
+	}
+	var bot1 struct {
+		Bot model.Member `json:"bot"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &bot1)
+	seqAfterBot, _ := st.LatestSeq(ctx)
+
+	// Replay same Idempotency-Key + same payload -> 200 OK, X-Idempotent-Replayed=true, identical bot, no new seq!
+	rec2 := doSignedWithIdemp(http.MethodPost, "/v1/bots", "outbox-bot-1", botPayload)
+	if rec2.Code != http.StatusOK || rec2.Header().Get(HeaderIdempotentReplay) != "true" {
+		t.Fatalf("bot replay: want 200 + X-Idempotent-Replayed=true, got %d hdr=%q body=%s", rec2.Code, rec2.Header().Get(HeaderIdempotentReplay), rec2.Body.String())
+	}
+	var bot2 struct {
+		Bot model.Member `json:"bot"`
+	}
+	_ = json.Unmarshal(rec2.Body.Bytes(), &bot2)
+	if bot2.Bot.ID != bot1.Bot.ID {
+		t.Fatalf("bot replay returned different ID: %s vs %s", bot2.Bot.ID, bot1.Bot.ID)
+	}
+	if seqNow, _ := st.LatestSeq(ctx); seqNow != seqAfterBot {
+		t.Fatalf("bot replay emitted duplicate event: seq %d -> %d", seqAfterBot, seqNow)
+	}
+
+	// Reusing same Idempotency-Key with DIFFERENT payload -> 409 IDEMPOTENCY_CONFLICT
+	recConflict := doSignedWithIdemp(http.MethodPost, "/v1/bots", "outbox-bot-1", map[string]any{"handle": "other-bot", "display_name": "Other"})
+	if recConflict.Code != http.StatusConflict {
+		t.Fatalf("conflicting replay: want 409, got %d", recConflict.Code)
+	}
+	var env model.ErrorEnvelope
+	_ = json.Unmarshal(recConflict.Body.Bytes(), &env)
+	if env.Error.Code != model.CodeIdempotencyConflict {
+		t.Fatalf("want IDEMPOTENCY_CONFLICT, got %s", env.Error.Code)
+	}
+
+	// 3. Concurrent outbox flush retries on POST /v1/conversations create exactly ONE channel!
+	chanPayload := map[string]any{"name": "offline-synced-channel", "member_ids": []string{bot1.Bot.ID}}
+	const workers = 6
+	results := make([]string, workers)
+	statuses := make([]int, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			r := doSignedWithIdemp(http.MethodPost, "/v1/conversations", "outbox-chan-1", chanPayload)
+			statuses[idx] = r.Code
+			var out struct {
+				Conversation model.Conversation `json:"conversation"`
+			}
+			_ = json.Unmarshal(r.Body.Bytes(), &out)
+			results[idx] = out.Conversation.ID
+		}(i)
+	}
+	wg.Wait()
+
+	createdCount := 0
+	for i := 0; i < workers; i++ {
+		if statuses[i] == http.StatusCreated {
+			createdCount++
+		} else if statuses[i] != http.StatusOK {
+			t.Fatalf("worker %d unexpected status %d", i, statuses[i])
+		}
+		if results[i] == "" || results[i] != results[0] {
+			t.Fatalf("concurrent channel replay diverged: %v", results)
+		}
+	}
+	if createdCount != 1 {
+		t.Fatalf("expected exactly 1 HTTP 201 among concurrent retries, got %d (statuses=%v)", createdCount, statuses)
 	}
 }

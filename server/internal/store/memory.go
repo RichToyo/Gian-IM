@@ -29,6 +29,7 @@ type MemoryStore struct {
 	convMsgs    map[string][]string // convID -> ordered msgIDs
 	msgIdemp    map[string]string   // convID|senderID|clientMsgID -> msgID
 	readCursors map[string]model.ReadCursor // convID|memberID -> cursor
+	idempKeys   map[string]IdempotencyRecord
 	events      []model.Event
 	nextSeq     uint64
 }
@@ -48,6 +49,7 @@ func NewMemoryStore() *MemoryStore {
 		convMsgs:    make(map[string][]string),
 		msgIdemp:    make(map[string]string),
 		readCursors: make(map[string]model.ReadCursor),
+		idempKeys:   make(map[string]IdempotencyRecord),
 	}
 }
 
@@ -1076,6 +1078,34 @@ func (s *MemoryStore) IsEventVisibleToDevice(ctx context.Context, deviceID strin
 		return false, err
 	}
 	return s.isEventVisibleLocked(toSet(vis), ev), nil
+}
+
+func (s *MemoryStore) GetIdempotencyRecord(ctx context.Context, deviceID, method, path, key string) (*IdempotencyRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	k := deviceID + "|" + method + "|" + path + "|" + key
+	rec, ok := s.idempKeys[k]
+	if !ok || !rec.ExpiresAt.After(time.Now().UTC()) {
+		return nil, nil
+	}
+	cp := rec
+	cp.ResponseBody = append([]byte(nil), rec.ResponseBody...)
+	return &cp, nil
+}
+
+func (s *MemoryStore) SaveIdempotencyRecord(ctx context.Context, rec IdempotencyRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := rec.DeviceID + "|" + rec.Method + "|" + rec.Path + "|" + rec.IdempotencyKey
+	now := time.Now().UTC()
+	if existing, ok := s.idempKeys[k]; ok && existing.ExpiresAt.After(now) {
+		return nil
+	}
+	cp := rec
+	cp.CreatedAt = now
+	cp.ResponseBody = append([]byte(nil), rec.ResponseBody...)
+	s.idempKeys[k] = cp
+	return nil
 }
 
 // --- MemoryStore internal helpers ---

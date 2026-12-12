@@ -60,6 +60,7 @@ type client struct {
 	memberID  string
 	conn      *websocket.Conn
 	send      chan outboundFrame
+	closedCh  chan struct{}
 	mu        sync.Mutex
 	replaying bool
 	pending   []model.Event
@@ -81,13 +82,39 @@ func (c *client) enqueue(frame outboundFrame) bool {
 	}
 }
 
+// enqueueBlocking delivers replay frames without dropping slow consumers during
+// large after_seq catch-up bursts (up to MaxInlineReplay=500 frames).
+func (c *client) enqueueBlocking(ctx context.Context, frame outboundFrame) bool {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return false
+	}
+	sendCh := c.send
+	closedCh := c.closedCh
+	c.mu.Unlock()
+
+	select {
+	case sendCh <- frame:
+		return true
+	case <-closedCh:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (c *client) closeLocked() {
+	if !c.closed {
+		c.closed = true
+		close(c.closedCh)
+	}
+}
+
 func (c *client) closeQueue() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.closed {
-		c.closed = true
-		close(c.send)
-	}
+	c.closeLocked()
 }
 
 type Hub struct {
@@ -186,8 +213,8 @@ func (h *Hub) Publish(ctx context.Context, ev model.Event) {
 			case c.send <- outboundFrame{payload: raw}:
 			default:
 				// Slow consumer: drop connection so client reconnects via after_seq.
-				c.closed = true
-				close(c.send)
+				c.closeLocked()
+				_ = c.conn.Close()
 			}
 			c.mu.Unlock()
 		}
@@ -249,7 +276,8 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, writeErr func(http
 		deviceID:  principal.Device.ID,
 		memberID:  principal.Member.ID,
 		conn:      conn,
-		send:      make(chan outboundFrame, 128),
+		send:      make(chan outboundFrame, 1024),
+		closedCh:  make(chan struct{}),
 		replaying: true,
 	}
 	h.register(c)
@@ -288,7 +316,7 @@ func (h *Hub) initialSync(ctx context.Context, c *client, hasAfterSeq bool, afte
 	if err != nil {
 		return err
 	}
-	if !c.enqueue(outboundFrame{payload: helloBytes}) {
+	if !c.enqueueBlocking(ctx, outboundFrame{payload: helloBytes}) {
 		return context.Canceled
 	}
 
@@ -307,7 +335,7 @@ func (h *Hub) initialSync(ctx context.Context, c *client, hasAfterSeq bool, afte
 			if err != nil {
 				return err
 			}
-			if !c.enqueue(outboundFrame{payload: evBytes}) {
+			if !c.enqueueBlocking(ctx, outboundFrame{payload: evBytes}) {
 				return context.Canceled
 			}
 		}
@@ -328,7 +356,7 @@ func (h *Hub) initialSync(ctx context.Context, c *client, hasAfterSeq bool, afte
 		if err != nil {
 			return err
 		}
-		if !c.enqueue(outboundFrame{payload: rcBytes}) {
+		if !c.enqueueBlocking(ctx, outboundFrame{payload: rcBytes}) {
 			return context.Canceled
 		}
 	}
@@ -349,8 +377,7 @@ func (h *Hub) initialSync(ctx context.Context, c *client, hasAfterSeq bool, afte
 				select {
 				case c.send <- outboundFrame{payload: raw}:
 				default:
-					c.closed = true
-					close(c.send)
+					c.closeLocked()
 					return context.Canceled
 				}
 			}
@@ -399,15 +426,20 @@ func (h *Hub) readLoop(c *client) {
 
 func (h *Hub) writeLoop(c *client, done chan struct{}) {
 	defer close(done)
-	for frame := range c.send {
-		_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-		if frame.closeCode != 0 {
-			msg := websocket.FormatCloseMessage(frame.closeCode, frame.closeMsg)
-			_ = c.conn.WriteMessage(websocket.CloseMessage, msg)
-			_ = c.conn.Close()
-			return
-		}
-		if err := c.conn.WriteMessage(websocket.TextMessage, frame.payload); err != nil {
+	for {
+		select {
+		case frame := <-c.send:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if frame.closeCode != 0 {
+				msg := websocket.FormatCloseMessage(frame.closeCode, frame.closeMsg)
+				_ = c.conn.WriteMessage(websocket.CloseMessage, msg)
+				_ = c.conn.Close()
+				return
+			}
+			if err := c.conn.WriteMessage(websocket.TextMessage, frame.payload); err != nil {
+				return
+			}
+		case <-c.closedCh:
 			return
 		}
 	}
