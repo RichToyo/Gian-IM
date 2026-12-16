@@ -211,6 +211,7 @@ type Conversation struct {
 	Name              *string          `json:"name"`
 	Topic             *string          `json:"topic"`
 	DMKey             *string          `json:"-"`
+	Discoverable      bool             `json:"discoverable"`
 	CreatedByMemberID string           `json:"created_by_member_id"`
 	MemberIDs         []string         `json:"member_ids"`
 	LastMessageID     *string          `json:"last_message_id"`
@@ -247,6 +248,12 @@ type ReadCursor struct {
 	LastReadMessageID *string   `json:"last_read_message_id"`
 	LastReadAt        Timestamp `json:"last_read_at"`
 	UpdatedAt         Timestamp `json:"updated_at"`
+}
+
+type PublicChannel struct {
+	Conversation Conversation `json:"conversation"`
+	MemberCount  int          `json:"member_count"`
+	Joined       bool         `json:"joined"`
 }
 
 type ConversationSummary struct {

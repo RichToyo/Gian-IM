@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,8 +27,8 @@ type MemoryStore struct {
 	convByDMKey map[string]string
 	convMembers map[string][]model.ConversationMember // convID -> members
 	messages    map[string]model.Message
-	convMsgs    map[string][]string // convID -> ordered msgIDs
-	msgIdemp    map[string]string   // convID|senderID|clientMsgID -> msgID
+	convMsgs    map[string][]string         // convID -> ordered msgIDs
+	msgIdemp    map[string]string           // convID|senderID|clientMsgID -> msgID
 	readCursors map[string]model.ReadCursor // convID|memberID -> cursor
 	idempKeys   map[string]IdempotencyRecord
 	events      []model.Event
@@ -431,6 +432,34 @@ func (s *MemoryStore) ListMembers(ctx context.Context, filter ListMembersFilter)
 	return out, nil
 }
 
+func (s *MemoryStore) UpdateMemberProfile(ctx context.Context, in UpdateMemberProfileInput) (*model.Member, *model.Event, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	member, ok := s.members[in.MemberID]
+	if !ok || member.Kind != model.MemberKindHuman || member.Status != model.MemberStatusActive {
+		return nil, nil, model.NewError(model.CodeNotFound, "Member not found.")
+	}
+	metadata := map[string]any{}
+	if len(member.Metadata) > 0 {
+		_ = json.Unmarshal(member.Metadata, &metadata)
+	}
+	var look any
+	if err := json.Unmarshal(in.Look, &look); err != nil {
+		return nil, nil, model.NewError(model.CodeInvalidArgument, "look_json must be a JSON object.")
+	}
+	metadata["look"] = look
+	member.Metadata, _ = json.Marshal(metadata)
+	member.DisplayName = in.DisplayName
+	member.AvatarURL = copyStrPtr(in.AvatarURL)
+	now := model.Now()
+	member.UpdatedAt = now
+	s.members[member.ID] = member
+	ev := s.appendEventLocked(model.EventMemberUpdated, nil, &member.ID, nil, model.MemberUpdatedPayload{
+		Member: *cloneMember(member), Reason: model.MemberReasonProfileUpdated,
+	}, now)
+	return cloneMember(member), &ev, nil
+}
+
 func (s *MemoryStore) OnboardBot(ctx context.Context, in OnboardBotInput) (*model.Member, *model.Event, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -536,6 +565,41 @@ func (s *MemoryStore) ListConversations(ctx context.Context, visibilityMemberIDs
 	return out, nil
 }
 
+func (s *MemoryStore) ListDiscoverableChannels(ctx context.Context, humanMemberID, query string) ([]model.PublicChannel, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	needle := strings.ToLower(strings.TrimSpace(query))
+	out := []model.PublicChannel{}
+	for _, conversation := range s.convs {
+		if conversation.Kind != model.ConversationKindChannel || !conversation.Discoverable {
+			continue
+		}
+		name, topic := "", ""
+		if conversation.Name != nil {
+			name = *conversation.Name
+		}
+		if conversation.Topic != nil {
+			topic = *conversation.Topic
+		}
+		if needle != "" && !strings.Contains(strings.ToLower(name), needle) && !strings.Contains(strings.ToLower(topic), needle) && !strings.Contains(strings.ToLower(conversation.ID), needle) {
+			continue
+		}
+		members := s.convMembers[conversation.ID]
+		joined := false
+		for _, member := range members {
+			if member.MemberID == humanMemberID {
+				joined = true
+				break
+			}
+		}
+		out = append(out, model.PublicChannel{Conversation: s.materializeConvLocked(conversation), MemberCount: len(members), Joined: joined})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return strings.ToLower(*out[i].Conversation.Name) < strings.ToLower(*out[j].Conversation.Name)
+	})
+	return out, nil
+}
+
 func (s *MemoryStore) CreateChannel(ctx context.Context, in CreateChannelInput) (*model.Conversation, *model.Event, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -558,6 +622,7 @@ func (s *MemoryStore) CreateChannel(ctx context.Context, in CreateChannelInput) 
 		Name:              &name,
 		Topic:             copyStrPtr(in.Topic),
 		CreatedByMemberID: in.ActingMemberID,
+		Discoverable:      in.Discoverable,
 		MemberIDs:         memberIDs,
 		CreatedAt:         now,
 		UpdatedAt:         now,
@@ -714,13 +779,14 @@ func (s *MemoryStore) AddConversationMembers(ctx context.Context, in AddMembersI
 	if !ok {
 		return nil, nil, nil, model.NewError(model.CodeNotFound, "Conversation not found.")
 	}
-	if !s.isMemberInConvLocked(in.ConversationID, in.ActingMemberID) {
+	uniqueIDs := model.DedupStrings(in.MemberIDs)
+	selfJoin := c.Discoverable && len(uniqueIDs) == 1 && uniqueIDs[0] == in.ActingMemberID
+	if !s.isMemberInConvLocked(in.ConversationID, in.ActingMemberID) && !selfJoin {
 		return nil, nil, nil, model.NewError(model.CodeNotConversationMember, "Acting member is not a member of this conversation.")
 	}
 	if c.Kind == model.ConversationKindDM {
 		return nil, nil, nil, model.NewError(model.CodeDMMutationNotAllowed, "Cannot add members to a DM conversation.")
 	}
-	uniqueIDs := model.DedupStrings(in.MemberIDs)
 	for _, mid := range uniqueIDs {
 		m, exists := s.members[mid]
 		if !exists {

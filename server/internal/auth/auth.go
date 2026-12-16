@@ -27,7 +27,7 @@ const (
 	HeaderNonce     = "X-Gian-Nonce"
 	HeaderSignature = "X-Gian-Signature"
 
-	MaxRequestBodyBytes = 1 << 20 // 1 MiB outer HTTP cap
+	MaxRequestBodyBytes = 8 << 20 // 8 MiB outer HTTP cap (5 MiB avatars plus JSON/base64 overhead)
 	ReplayWindow        = 2 * model.TimestampSkewSeconds * time.Second
 	LastSeenThrottle    = 60 * time.Second
 )

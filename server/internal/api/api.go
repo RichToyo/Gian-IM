@@ -68,6 +68,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// 3-4. Identity & Directory
 	mux.Handle("GET /v1/me", authed(s.handleGetMe))
 	mux.Handle("GET /v1/members", authed(s.handleListMembers))
+	mux.Handle("PATCH /v1/members/me", authed(s.handleUpdateProfile))
 
 	// 5-6. Hosted Bot Lifecycle
 	mux.Handle("POST /v1/bots", authedIdemp(s.handleOnboardBot))
@@ -79,7 +80,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/conversations/dm", authedIdemp(s.handleGetOrCreateDM))
 	mux.Handle("GET /v1/conversations/{id}", authed(s.handleGetConversation))
 	mux.Handle("PATCH /v1/conversations/{id}", authed(s.handleUpdateConversation))
+	mux.Handle("GET /v1/channels/discoverable", authed(s.handleListDiscoverableChannels))
 	mux.Handle("POST /v1/conversations/{id}/members", authedIdemp(s.handleAddConversationMembers))
+	mux.Handle("POST /v1/conversations/{id}/join", authedIdemp(s.handleJoinChannel))
 	mux.Handle("DELETE /v1/conversations/{id}/members/{memberId}", authed(s.handleRemoveConversationMember))
 
 	// 14-16. Messages & Read Cursors
@@ -235,6 +238,45 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, map[string]any{"members": members})
 }
 
+type updateProfileRequest struct {
+	DisplayName string          `json:"display_name"`
+	AvatarURL   *string         `json:"avatar_url"`
+	Look        json.RawMessage `json:"look_json"`
+}
+
+func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req updateProfileRequest
+	if err := decodeStrictJSON(r.Body, &req); err != nil {
+		WriteError(w, err)
+		return
+	}
+	if err := model.ValidateDisplayName(req.DisplayName); err != nil {
+		WriteError(w, err)
+		return
+	}
+	if req.AvatarURL != nil && len(*req.AvatarURL) > 512 {
+		WriteError(w, model.NewError(model.CodeInvalidArgument, "avatar_url must be at most 512 characters."))
+		return
+	}
+	var look map[string]any
+	if len(req.Look) == 0 || json.Unmarshal(req.Look, &look) != nil || look == nil {
+		WriteError(w, model.NewError(model.CodeInvalidArgument, "look_json must be a JSON object."))
+		return
+	}
+	member, ev, err := s.store.UpdateMemberProfile(r.Context(), store.UpdateMemberProfileInput{
+		MemberID: p.Member.ID, DisplayName: strings.TrimSpace(req.DisplayName), AvatarURL: req.AvatarURL, Look: req.Look,
+	})
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	if ev != nil && s.hub != nil {
+		s.hub.Publish(r.Context(), *ev)
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"member": member})
+}
+
 // --- 6.5 POST /v1/bots ---
 
 type onboardBotRequest struct {
@@ -346,13 +388,39 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	WriteJSON(w, http.StatusOK, map[string]any{"conversations": convs})
 }
 
+func (s *Server) handleListDiscoverableChannels(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	channels, err := s.store.ListDiscoverableChannels(r.Context(), p.Member.ID, r.URL.Query().Get("q"))
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"channels": channels})
+}
+
+func (s *Server) handleJoinChannel(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	conversation, added, ev, err := s.store.AddConversationMembers(r.Context(), store.AddMembersInput{
+		ConversationID: r.PathValue("id"), ActingMemberID: p.Member.ID, MemberIDs: []string{p.Member.ID},
+	})
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	if ev != nil && s.hub != nil {
+		s.hub.Publish(r.Context(), *ev)
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"conversation": conversation, "added_member_ids": added})
+}
+
 // --- 6.8 POST /v1/conversations ---
 
 type createChannelRequest struct {
-	Name      string   `json:"name"`
-	Topic     *string  `json:"topic"`
-	MemberIDs []string `json:"member_ids"`
-	AsBotID   *string  `json:"as_bot_id"`
+	Name         string   `json:"name"`
+	Topic        *string  `json:"topic"`
+	MemberIDs    []string `json:"member_ids"`
+	AsBotID      *string  `json:"as_bot_id"`
+	Discoverable bool     `json:"discoverable"`
 }
 
 func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
@@ -384,6 +452,7 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		Name:           name,
 		Topic:          req.Topic,
 		MemberIDs:      req.MemberIDs,
+		Discoverable:   req.Discoverable,
 	})
 	if err != nil {
 		WriteError(w, err)

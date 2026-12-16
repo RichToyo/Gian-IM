@@ -625,6 +625,49 @@ func (s *MySQLStore) ListMembers(ctx context.Context, filter ListMembersFilter) 
 	return out, wrapDBErr(rows.Err())
 }
 
+func (s *MySQLStore) UpdateMemberProfile(ctx context.Context, in UpdateMemberProfileInput) (*model.Member, *model.Event, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, wrapDBErr(err)
+	}
+	defer rollbackQuietly(tx)
+	member, err := scanMemberRow(tx.QueryRowContext(ctx, selectMemberSQL+" WHERE id = ? FOR UPDATE", in.MemberID))
+	if err != nil {
+		return nil, nil, wrapDBErr(err)
+	}
+	if member.Kind != model.MemberKindHuman || member.Status != model.MemberStatusActive {
+		return nil, nil, model.NewError(model.CodeNotFound, "Member not found.")
+	}
+	metadata := map[string]any{}
+	if len(member.Metadata) > 0 {
+		_ = json.Unmarshal(member.Metadata, &metadata)
+	}
+	var look any
+	if err := json.Unmarshal(in.Look, &look); err != nil {
+		return nil, nil, model.NewError(model.CodeInvalidArgument, "look_json must be a JSON object.")
+	}
+	metadata["look"] = look
+	member.Metadata, _ = json.Marshal(metadata)
+	member.DisplayName = in.DisplayName
+	member.AvatarURL = in.AvatarURL
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	member.UpdatedAt = model.NewTimestamp(now)
+	if _, err := tx.ExecContext(ctx, `UPDATE members SET display_name = ?, avatar_url = ?, metadata = ?, updated_at = ? WHERE id = ?`,
+		member.DisplayName, member.AvatarURL, string(member.Metadata), now, member.ID); err != nil {
+		return nil, nil, wrapDBErr(err)
+	}
+	ev, err := insertEventTx(ctx, tx, model.EventMemberUpdated, nil, &member.ID, nil, model.MemberUpdatedPayload{
+		Member: *member, Reason: model.MemberReasonProfileUpdated,
+	}, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, wrapDBErr(err)
+	}
+	return member, ev, nil
+}
+
 func (s *MySQLStore) OnboardBot(ctx context.Context, in OnboardBotInput) (*model.Member, *model.Event, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -742,7 +785,7 @@ func (s *MySQLStore) ListConversations(ctx context.Context, visibilityMemberIDs 
 
 	ph, args := inClause(visibilityMemberIDs)
 	q := fmt.Sprintf(`
-SELECT c.id, c.kind, c.name, c.topic, c.dm_key, c.created_by_member_id,
+SELECT c.id, c.kind, c.name, c.topic, c.dm_key, c.discoverable, c.created_by_member_id,
        c.last_message_id, c.last_message_at, c.created_at, c.updated_at, c.archived_at
 FROM conversations c
 WHERE EXISTS (
@@ -807,6 +850,49 @@ FROM read_cursors WHERE conversation_id = ? AND member_id = ?`, convs[i].ID, hum
 	return summaries, nil
 }
 
+func (s *MySQLStore) ListDiscoverableChannels(ctx context.Context, humanMemberID, query string) ([]model.PublicChannel, error) {
+	needle := "%" + strings.ToLower(strings.TrimSpace(query)) + "%"
+	rows, err := s.db.QueryContext(ctx, `
+SELECT c.id, c.kind, c.name, c.topic, c.dm_key, c.discoverable, c.created_by_member_id,
+       c.last_message_id, c.last_message_at, c.created_at, c.updated_at, c.archived_at,
+       (SELECT COUNT(*) FROM conversation_members cm WHERE cm.conversation_id = c.id),
+       EXISTS(SELECT 1 FROM conversation_members mine WHERE mine.conversation_id = c.id AND mine.member_id = ?)
+FROM conversations c
+WHERE c.kind = 'channel' AND c.discoverable = TRUE
+  AND (? = '%%' OR LOWER(COALESCE(c.name, '')) LIKE ? OR LOWER(COALESCE(c.topic, '')) LIKE ? OR LOWER(c.id) LIKE ?)
+ORDER BY LOWER(c.name), c.id`, humanMemberID, needle, needle, needle, needle)
+	if err != nil {
+		return nil, wrapDBErr(err)
+	}
+	defer rows.Close()
+	out := []model.PublicChannel{}
+	for rows.Next() {
+		var item model.PublicChannel
+		var name, topic, dmKey, lastMessageID sql.NullString
+		var lastMessageAt, archivedAt sql.NullTime
+		var createdAt, updatedAt time.Time
+		if err := rows.Scan(&item.Conversation.ID, &item.Conversation.Kind, &name, &topic, &dmKey, &item.Conversation.Discoverable,
+			&item.Conversation.CreatedByMemberID, &lastMessageID, &lastMessageAt, &createdAt, &updatedAt, &archivedAt, &item.MemberCount, &item.Joined); err != nil {
+			return nil, wrapDBErr(err)
+		}
+		item.Conversation.Name = nullStrPtr(name)
+		item.Conversation.Topic = nullStrPtr(topic)
+		item.Conversation.DMKey = nullStrPtr(dmKey)
+		item.Conversation.LastMessageID = nullStrPtr(lastMessageID)
+		item.Conversation.LastMessageAt = nullTimePtr(lastMessageAt)
+		item.Conversation.CreatedAt = model.NewTimestamp(createdAt)
+		item.Conversation.UpdatedAt = model.NewTimestamp(updatedAt)
+		item.Conversation.ArchivedAt = nullTimePtr(archivedAt)
+		memberIDs, err := loadConversationMemberIDs(ctx, s.db, item.Conversation.ID)
+		if err != nil {
+			return nil, err
+		}
+		item.Conversation.MemberIDs = memberIDs
+		out = append(out, item)
+	}
+	return out, wrapDBErr(rows.Err())
+}
+
 func (s *MySQLStore) CreateChannel(ctx context.Context, in CreateChannelInput) (*model.Conversation, *model.Event, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -827,15 +913,16 @@ func (s *MySQLStore) CreateChannel(ctx context.Context, in CreateChannelInput) (
 		Name:              &name,
 		Topic:             in.Topic,
 		CreatedByMemberID: in.ActingMemberID,
+		Discoverable:      in.Discoverable,
 		MemberIDs:         memberIDs,
 		CreatedAt:         model.NewTimestamp(now),
 		UpdatedAt:         model.NewTimestamp(now),
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO conversations (id, kind, name, topic, dm_key, created_by_member_id, created_at, updated_at)
-VALUES (?, 'channel', ?, ?, NULL, ?, ?, ?)`,
-		conv.ID, conv.Name, conv.Topic, conv.CreatedByMemberID, now, now,
+INSERT INTO conversations (id, kind, name, topic, dm_key, discoverable, created_by_member_id, created_at, updated_at)
+VALUES (?, 'channel', ?, ?, NULL, ?, ?, ?, ?)`,
+		conv.ID, conv.Name, conv.Topic, conv.Discoverable, conv.CreatedByMemberID, now, now,
 	); err != nil {
 		return nil, nil, wrapDBErr(err)
 	}
@@ -1081,14 +1168,17 @@ func (s *MySQLStore) AddConversationMembers(ctx context.Context, in AddMembersIn
 	if err != nil {
 		return nil, nil, nil, wrapDBErr(err)
 	}
-	if err := ensureMemberInConvTx(ctx, tx, in.ConversationID, in.ActingMemberID); err != nil {
-		return nil, nil, nil, err
+	uniqueIDs := model.DedupStrings(in.MemberIDs)
+	selfJoin := conv.Discoverable && len(uniqueIDs) == 1 && uniqueIDs[0] == in.ActingMemberID
+	if !selfJoin {
+		if err := ensureMemberInConvTx(ctx, tx, in.ConversationID, in.ActingMemberID); err != nil {
+			return nil, nil, nil, err
+		}
 	}
 	if conv.Kind == model.ConversationKindDM {
 		return nil, nil, nil, model.NewError(model.CodeDMMutationNotAllowed, "Cannot add members to a DM conversation.")
 	}
 
-	uniqueIDs := model.DedupStrings(in.MemberIDs)
 	if err := verifyActiveMembersTx(ctx, tx, uniqueIDs); err != nil {
 		return nil, nil, nil, err
 	}
@@ -1687,7 +1777,7 @@ SELECT id, kind, handle, display_name, avatar_url, status,
 FROM members`
 
 const selectConversationSQL = `
-SELECT id, kind, name, topic, dm_key, created_by_member_id,
+SELECT id, kind, name, topic, dm_key, discoverable, created_by_member_id,
        last_message_id, last_message_at, created_at, updated_at, archived_at
 FROM conversations`
 
@@ -1782,14 +1872,14 @@ func scanDevice(r rowScanner) (model.TrustedDevice, error) {
 
 func scanConversation(r rowScanner) (model.Conversation, error) {
 	var (
-		c                      model.Conversation
-		name, topic, dmKey     sql.NullString
-		lastMsgID              sql.NullString
-		lastMsgAt, archivedAt  sql.NullTime
-		createdAt, updatedAt   time.Time
+		c                     model.Conversation
+		name, topic, dmKey    sql.NullString
+		lastMsgID             sql.NullString
+		lastMsgAt, archivedAt sql.NullTime
+		createdAt, updatedAt  time.Time
 	)
 	err := r.Scan(
-		&c.ID, &c.Kind, &name, &topic, &dmKey, &c.CreatedByMemberID,
+		&c.ID, &c.Kind, &name, &topic, &dmKey, &c.Discoverable, &c.CreatedByMemberID,
 		&lastMsgID, &lastMsgAt, &createdAt, &updatedAt, &archivedAt,
 	)
 	if err != nil {
@@ -1837,9 +1927,9 @@ func scanMessageRow(r rowScanner) (*model.Message, error) {
 
 func scanReadCursorRow(r rowScanner) (*model.ReadCursor, error) {
 	var (
-		rc                 model.ReadCursor
-		lastMsgID          sql.NullString
-		lastRead, updated  time.Time
+		rc                model.ReadCursor
+		lastMsgID         sql.NullString
+		lastRead, updated time.Time
 	)
 	err := r.Scan(&rc.ConversationID, &rc.MemberID, &lastMsgID, &lastRead, &updated)
 	if err != nil {
@@ -1853,10 +1943,10 @@ func scanReadCursorRow(r rowScanner) (*model.ReadCursor, error) {
 
 func scanEventRow(r rowScanner) (model.Event, error) {
 	var (
-		ev                         model.Event
-		convID, actorID, affected  sql.NullString
-		payload                    []byte
-		occurred                   time.Time
+		ev                        model.Event
+		convID, actorID, affected sql.NullString
+		payload                   []byte
+		occurred                  time.Time
 	)
 	err := r.Scan(&ev.Seq, &ev.EventID, &ev.Type, &convID, &actorID, &affected, &payload, &occurred)
 	if err != nil {

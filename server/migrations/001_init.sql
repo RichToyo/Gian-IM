@@ -134,6 +134,7 @@ CREATE TABLE conversations (
   name                 VARCHAR(128) NULL COMMENT 'Required for channel; NULL for dm',
   topic                VARCHAR(512) NULL,
   dm_key               VARCHAR(130) NULL COMMENT 'Canonical pair LEAST(a,b):GREATEST(a,b) for dm; NULL for channel',
+  discoverable         BOOLEAN      NOT NULL DEFAULT FALSE,
   created_by_member_id VARCHAR(64)  NOT NULL,
   last_message_id      VARCHAR(64)  NULL,
   last_message_at      DATETIME(3)  NULL,
@@ -144,6 +145,7 @@ CREATE TABLE conversations (
   PRIMARY KEY (id),
   UNIQUE KEY uq_conversations_dm_key (dm_key),
   KEY idx_conversations_kind_activity (kind, last_message_at, id),
+  KEY idx_conversations_discoverable (discoverable, kind, name),
   KEY idx_conversations_created_by (created_by_member_id),
 
   CONSTRAINT fk_conversations_created_by

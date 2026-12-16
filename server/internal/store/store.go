@@ -51,6 +51,13 @@ type ListMembersFilter struct {
 	HostDeviceID *string
 }
 
+type UpdateMemberProfileInput struct {
+	MemberID    string
+	DisplayName string
+	AvatarURL   *string
+	Look        json.RawMessage
+}
+
 type OnboardBotInput struct {
 	OwnerMemberID string
 	HostDeviceID  string
@@ -66,6 +73,7 @@ type CreateChannelInput struct {
 	Name           string
 	Topic          *string
 	MemberIDs      []string
+	Discoverable   bool
 }
 
 type GetConversationResult struct {
@@ -162,11 +170,13 @@ type Store interface {
 	// Identity, Directory & Bots
 	GetMe(ctx context.Context, deviceID string) (*MeResult, error)
 	ListMembers(ctx context.Context, filter ListMembersFilter) ([]model.Member, error)
+	UpdateMemberProfile(ctx context.Context, in UpdateMemberProfileInput) (*model.Member, *model.Event, error)
 	OnboardBot(ctx context.Context, in OnboardBotInput) (*model.Member, *model.Event, error)
 	OffboardBot(ctx context.Context, botID, hostDeviceID string) (*model.Member, *model.Event, error)
 
 	// Conversations & Membership
 	ListConversations(ctx context.Context, visibilityMemberIDs []string, humanMemberID string) ([]model.ConversationSummary, error)
+	ListDiscoverableChannels(ctx context.Context, humanMemberID, query string) ([]model.PublicChannel, error)
 	CreateChannel(ctx context.Context, in CreateChannelInput) (*model.Conversation, *model.Event, error)
 	GetOrCreateDM(ctx context.Context, actingMemberID, peerMemberID string) (*model.Conversation, bool, *model.Event, error)
 	GetConversation(ctx context.Context, convID string, visibilityMemberIDs []string) (*GetConversationResult, error)
