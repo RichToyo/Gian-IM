@@ -1899,19 +1899,21 @@ func scanConversation(r rowScanner) (model.Conversation, error) {
 
 func scanMessageRow(r rowScanner) (*model.Message, error) {
 	var (
-		m           model.Message
-		rootID      sql.NullString
-		mentionsRaw []byte
-		lastReplyAt sql.NullTime
-		createdAt   time.Time
+		m            model.Message
+		rootID       sql.NullString
+		senderDevice sql.NullString
+		mentionsRaw  []byte
+		lastReplyAt  sql.NullTime
+		createdAt    time.Time
 	)
 	err := r.Scan(
-		&m.ID, &m.ConversationID, &m.SenderMemberID, &m.SenderDeviceID, &m.ClientMsgID,
+		&m.ID, &m.ConversationID, &m.SenderMemberID, &senderDevice, &m.ClientMsgID,
 		&rootID, &m.Body, &mentionsRaw, &m.ReplyCount, &lastReplyAt, &createdAt,
 	)
 	if err != nil {
 		return nil, err
 	}
+	m.SenderDeviceID = senderDevice.String
 	m.RootID = nullStrPtr(rootID)
 	m.Mentions = []string{}
 	if len(mentionsRaw) > 0 {
