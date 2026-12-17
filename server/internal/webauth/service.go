@@ -334,18 +334,17 @@ func VerifyTOTP(ctx context.Context, store Store, userID, code string, at time.T
 }
 
 func (s *Service) Rebind(ctx context.Context, auth *AuthContext, password, code string) (string, string, error) {
-	if auth.Session.Restricted {
-		return "", "", ErrRebindRequired
-	}
 	if !VerifyPassword(auth.Identity.PasswordHash, password) {
 		return "", "", ErrInvalidCredentials
 	}
-	step, ok := MatchTOTP(auth.Identity.TOTPSecret, code, s.Now())
-	if !ok || (auth.Identity.TOTPLastStep != nil && step <= *auth.Identity.TOTPLastStep) {
-		return "", "", ErrInvalidCredentials
-	}
-	if err := s.store.RegenerateRecovery(ctx, auth.Identity.ID, "", step, nil, s.Now()); err != nil {
-		return "", "", err
+	if !auth.Session.Restricted {
+		step, ok := MatchTOTP(auth.Identity.TOTPSecret, code, s.Now())
+		if !ok || (auth.Identity.TOTPLastStep != nil && step <= *auth.Identity.TOTPLastStep) {
+			return "", "", ErrInvalidCredentials
+		}
+		if err := s.store.RegenerateRecovery(ctx, auth.Identity.ID, "", step, nil, s.Now()); err != nil {
+			return "", "", err
+		}
 	}
 	secret, err := NewTOTPSecret()
 	if err != nil {

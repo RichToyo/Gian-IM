@@ -28,17 +28,3 @@ CREATE TABLE im_asks (
   KEY idx_im_asks_pending (company_id, host_device_id, status, created_at),
   KEY idx_im_asks_target (company_id, target_member_id, status, expires_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-ALTER TABLE events
-  MODIFY COLUMN type ENUM(
-    'message.created',
-    'conversation.created',
-    'conversation.updated',
-    'member.updated',
-    'read.updated',
-    'ask.updated',
-    'ask.answered',
-    'ask.acked',
-    'ask.expired',
-    'ask.cancelled'
-  ) NOT NULL;

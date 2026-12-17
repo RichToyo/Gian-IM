@@ -49,7 +49,7 @@ func (h *Handler) RegisterAuthRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/web/auth/login", h.public(h.login))
 	mux.HandleFunc("POST /v1/web/auth/totp/setup", h.totpSetup)
 	mux.HandleFunc("POST /v1/web/auth/totp/confirm", h.totpConfirm)
-	mux.HandleFunc("POST /v1/web/auth/totp/rebind", h.active(h.totpRebind))
+	mux.HandleFunc("POST /v1/web/auth/totp/rebind", h.authenticated(h.totpRebind, true))
 	mux.HandleFunc("POST /v1/web/auth/recovery/regenerate", h.active(h.recoveryRegenerate))
 	mux.HandleFunc("GET /v1/web/session", h.sessionRoute)
 	mux.HandleFunc("POST /v1/web/session/refresh", h.active(h.refresh))

@@ -240,7 +240,7 @@ func TestRecoveryLoginForcesRebindAndRevokesSessions(t *testing.T) {
 	requireError(t, f.request(t, "GET", "/v1/web/session", nil, owner.cookie, "", ""), http.StatusUnauthorized, "SESSION_REVOKED")
 	requireError(t, f.request(t, "GET", "/v1/web/events", nil, restricted, "", testOrigin), http.StatusForbidden, "TOTP_REBIND_REQUIRED")
 	requireStatus(t, f.request(t, "GET", "/v1/web/session", nil, restricted, "", ""), http.StatusOK)
-	setup := f.request(t, "POST", "/v1/web/auth/totp/setup", map[string]any{}, restricted, restricted.Value, testOrigin)
+	setup := f.request(t, "POST", "/v1/web/auth/totp/rebind", map[string]string{"password": "owner password 123"}, restricted, restricted.Value, testOrigin)
 	requireStatus(t, setup, http.StatusOK)
 	secret := decodeResponse[struct {
 		Secret string `json:"secret"`

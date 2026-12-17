@@ -167,6 +167,9 @@ func (s *MySQLStore) CompleteAccount(ctx context.Context, setupID string, in Acc
 	if err != nil {
 		return Identity{}, err
 	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO company_member_roles(company_id,member_id,role) VALUES(?,?,IF(?='owner','Owner','Member'))", companyID, memberID, role); err != nil {
+		return Identity{}, err
+	}
 	if _, err := tx.ExecContext(ctx, "UPDATE web_setups SET identity_id=? WHERE id=?", identityID, setupID); err != nil {
 		return Identity{}, err
 	}
