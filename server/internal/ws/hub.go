@@ -117,13 +117,21 @@ func (c *client) closeQueue() {
 	c.closeLocked()
 }
 
+type wakeSubscriber struct {
+	deviceID string
+	memberID string
+	ch       chan struct{}
+	once     sync.Once
+}
+
 type Hub struct {
 	store             store.Store
 	heartbeatInterval time.Duration
 	upgrader          websocket.Upgrader
 
 	mu      sync.RWMutex
-	clients map[string]map[*client]struct{} // deviceID -> active connections
+	clients map[string]map[*client]struct{}         // deviceID -> active connections
+	wakers  map[string]map[*wakeSubscriber]struct{} // deviceID -> active wake subscribers
 }
 
 func NewHub(s store.Store, heartbeatInterval time.Duration) *Hub {
@@ -139,7 +147,52 @@ func NewHub(s store.Store, heartbeatInterval time.Duration) *Hub {
 			CheckOrigin:     func(r *http.Request) bool { return true },
 		},
 		clients: make(map[string]map[*client]struct{}),
+		wakers:  make(map[string]map[*wakeSubscriber]struct{}),
 	}
+}
+
+// SubscribeWake registers a coalesced wake-up channel for a device/member
+// (such as a Remote Web session keyed by webdev_<sessionID>). Callers must
+// invoke the returned unsubscribe function on disconnect to avoid leaks.
+func (h *Hub) SubscribeWake(deviceID, memberID string) (<-chan struct{}, func()) {
+	sub := &wakeSubscriber{
+		deviceID: deviceID,
+		memberID: memberID,
+		ch:       make(chan struct{}, 1),
+	}
+	h.mu.Lock()
+	set := h.wakers[deviceID]
+	if set == nil {
+		set = make(map[*wakeSubscriber]struct{})
+		h.wakers[deviceID] = set
+	}
+	set[sub] = struct{}{}
+	h.mu.Unlock()
+
+	unsubscribe := func() {
+		sub.once.Do(func() {
+			h.mu.Lock()
+			if set := h.wakers[deviceID]; set != nil {
+				delete(set, sub)
+				if len(set) == 0 {
+					delete(h.wakers, deviceID)
+				}
+			}
+			h.mu.Unlock()
+		})
+	}
+	return sub.ch, unsubscribe
+}
+
+// WakeSubscriberCount returns the number of active wake subscriptions.
+func (h *Hub) WakeSubscriberCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	total := 0
+	for _, set := range h.wakers {
+		total += len(set)
+	}
+	return total
 }
 
 func (h *Hub) register(c *client) {
@@ -165,11 +218,10 @@ func (h *Hub) unregister(c *client) {
 	c.closeQueue()
 }
 
-// Publish broadcasts a committed domain event to all connected devices whose
-// visibility set V(D) permits seeing it.
+// Publish broadcasts a committed domain event to all connected devices and
+// wake subscribers whose visibility set V(D) permits seeing it.
 func (h *Hub) Publish(ctx context.Context, ev model.Event) {
-	raw, err := json.Marshal(ev)
-	if err != nil {
+	if h.store == nil {
 		return
 	}
 
@@ -178,45 +230,90 @@ func (h *Hub) Publish(ctx context.Context, ev model.Event) {
 	for did := range h.clients {
 		deviceIDs = append(deviceIDs, did)
 	}
+	wakeDeviceIDs := make([]string, 0, len(h.wakers))
+	for did := range h.wakers {
+		wakeDeviceIDs = append(wakeDeviceIDs, did)
+	}
 	h.mu.RUnlock()
 
-	for _, did := range deviceIDs {
-		visible, err := h.store.IsEventVisibleToDevice(ctx, did, ev)
-		if err != nil || !visible {
+	if len(deviceIDs) == 0 && len(wakeDeviceIDs) == 0 {
+		return
+	}
+
+	visibility := make(map[string]bool, len(deviceIDs)+len(wakeDeviceIDs))
+	isVisible := func(did string) bool {
+		if v, ok := visibility[did]; ok {
+			return v
+		}
+		v, err := h.store.IsEventVisibleToDevice(ctx, did, ev)
+		if err != nil {
+			v = false
+		}
+		visibility[did] = v
+		return v
+	}
+
+	if len(deviceIDs) > 0 {
+		raw, err := json.Marshal(ev)
+		if err == nil {
+			for _, did := range deviceIDs {
+				if !isVisible(did) {
+					continue
+				}
+
+				h.mu.RLock()
+				conns := make([]*client, 0, len(h.clients[did]))
+				for c := range h.clients[did] {
+					conns = append(conns, c)
+				}
+				h.mu.RUnlock()
+
+				for _, c := range conns {
+					c.mu.Lock()
+					if c.closed {
+						c.mu.Unlock()
+						continue
+					}
+					if c.replaying {
+						c.pending = append(c.pending, ev)
+						c.mu.Unlock()
+						continue
+					}
+					if ev.Seq <= c.lastSent {
+						c.mu.Unlock()
+						continue
+					}
+					c.lastSent = ev.Seq
+					select {
+					case c.send <- outboundFrame{payload: raw}:
+					default:
+						// Slow consumer: drop connection so client reconnects via after_seq.
+						c.closeLocked()
+						_ = c.conn.Close()
+					}
+					c.mu.Unlock()
+				}
+			}
+		}
+	}
+
+	for _, did := range wakeDeviceIDs {
+		if !isVisible(did) {
 			continue
 		}
 
 		h.mu.RLock()
-		conns := make([]*client, 0, len(h.clients[did]))
-		for c := range h.clients[did] {
-			conns = append(conns, c)
+		subs := make([]*wakeSubscriber, 0, len(h.wakers[did]))
+		for sub := range h.wakers[did] {
+			subs = append(subs, sub)
 		}
 		h.mu.RUnlock()
 
-		for _, c := range conns {
-			c.mu.Lock()
-			if c.closed {
-				c.mu.Unlock()
-				continue
-			}
-			if c.replaying {
-				c.pending = append(c.pending, ev)
-				c.mu.Unlock()
-				continue
-			}
-			if ev.Seq <= c.lastSent {
-				c.mu.Unlock()
-				continue
-			}
-			c.lastSent = ev.Seq
+		for _, sub := range subs {
 			select {
-			case c.send <- outboundFrame{payload: raw}:
+			case sub.ch <- struct{}{}:
 			default:
-				// Slow consumer: drop connection so client reconnects via after_seq.
-				c.closeLocked()
-				_ = c.conn.Close()
 			}
-			c.mu.Unlock()
 		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RichToyo/Gian-IM/server/internal/id"
+	"github.com/RichToyo/Gian-IM/server/internal/model"
 )
 
 type MySQLStore struct{ db *sql.DB }
@@ -74,28 +75,56 @@ func getAsk(ctx context.Context, tx *sql.Tx, companyID, askID string, lock bool)
 	return a, err
 }
 
-func insertEvent(ctx context.Context, tx *sql.Tx, ask Ask, now time.Time) (*Event, error) {
-	payload, err := json.Marshal(map[string]any{"ask": ask})
+// GetByMessageID loads the im_asks record backing a kind='ask' message.
+func (s *MySQLStore) GetByMessageID(ctx context.Context, messageID string) (Ask, error) {
+	a, err := scanAsk(s.db.QueryRowContext(ctx, `SELECT `+askColumns+` FROM im_asks WHERE message_id = ?`, messageID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Ask{}, ErrNotFound
+	}
+	return a, err
+}
+
+func insertDomainEventTx(ctx context.Context, tx *sql.Tx, evType, convID string, actorID, affectedID *string, payloadObj any, now time.Time) (uint64, string, json.RawMessage, error) {
+	payload, err := json.Marshal(payloadObj)
 	if err != nil {
-		return nil, err
+		return 0, "", nil, err
+	}
+	eventID := id.NewEventID()
+	res, err := tx.ExecContext(ctx, `INSERT INTO events (event_id, type, conversation_id, actor_member_id, affected_member_id, payload, occurred_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, eventID, evType, convID, actorID, affectedID, payload, now)
+	if err != nil {
+		return 0, "", nil, err
 	}
 	var seq uint64
-	eventID := id.NewEventID()
-	res, err := tx.ExecContext(ctx, `INSERT INTO events (event_id, type, conversation_id, affected_member_id, payload, occurred_at)
-		VALUES (?, 'ask.updated', ?, ?, ?, ?)`, eventID, ask.ConversationID, ask.TargetMemberID, payload, now)
+	if lastID, err := res.LastInsertId(); err == nil && lastID > 0 {
+		seq = uint64(lastID)
+	}
+	return seq, eventID, payload, nil
+}
+
+func insertEvent(ctx context.Context, tx *sql.Tx, ask Ask, now time.Time) (*Event, error) {
+	affected := ask.TargetMemberID
+	seq, eventID, payload, err := insertDomainEventTx(ctx, tx, "ask.updated", ask.ConversationID, nil, &affected, map[string]any{"ask": ask}, now)
 	if err != nil {
 		return nil, err
 	}
-	lastID, err := res.LastInsertId()
-	if err == nil && lastID > 0 {
-		seq = uint64(lastID)
-	}
-	return &Event{Seq: seq, Type: "ask.updated", CompanyID: ask.CompanyID, ConversationID: ask.ConversationID, MessageID: ask.MessageID, Ask: ask, CreatedAt: now}, nil
+	return &Event{
+		Seq:              seq,
+		EventID:          eventID,
+		Type:             "ask.updated",
+		CompanyID:        ask.CompanyID,
+		ConversationID:   ask.ConversationID,
+		MessageID:        ask.MessageID,
+		AffectedMemberID: &affected,
+		Payload:          payload,
+		Ask:              ask,
+		CreatedAt:        now,
+	}, nil
 }
 
 func rollback(tx *sql.Tx) { _ = tx.Rollback() }
 
-func (s *MySQLStore) Publish(ctx context.Context, in PublishInput) (Ask, *Event, bool, error) {
+func (s *MySQLStore) Publish(ctx context.Context, in PublishInput) (Ask, []Event, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Ask{}, nil, false, err
@@ -129,19 +158,23 @@ func (s *MySQLStore) Publish(ctx context.Context, in PublishInput) (Ask, *Event,
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	dmKey := in.RecipientID + ":" + in.SourceMemberID
+	memberIDs := []string{in.RecipientID, in.SourceMemberID}
 	if in.SourceMemberID < in.RecipientID {
 		dmKey = in.SourceMemberID + ":" + in.RecipientID
+		memberIDs = []string{in.SourceMemberID, in.RecipientID}
 	}
-	conversationID := id.NewConversationID()
+	newConvID := id.NewConversationID()
 	_, err = tx.ExecContext(ctx, `INSERT INTO conversations (id, kind, dm_key, created_by_member_id, created_at, updated_at)
-		VALUES (?, 'dm', ?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = id`, conversationID, dmKey, in.SourceMemberID, now, now)
+		VALUES (?, 'dm', ?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = id`, newConvID, dmKey, in.SourceMemberID, now, now)
 	if err != nil {
 		return Ask{}, nil, false, err
 	}
+	var conversationID string
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM conversations WHERE dm_key = ?`, dmKey).Scan(&conversationID); err != nil {
 		return Ask{}, nil, false, err
 	}
-	for _, memberID := range []string{in.RecipientID, in.SourceMemberID} {
+	convCreated := conversationID == newConvID
+	for _, memberID := range memberIDs {
 		if _, err := tx.ExecContext(ctx, `INSERT IGNORE INTO conversation_members (conversation_id, member_id, added_by_member_id) VALUES (?, ?, ?)`, conversationID, memberID, in.SourceMemberID); err != nil {
 			return Ask{}, nil, false, err
 		}
@@ -167,14 +200,78 @@ func (s *MySQLStore) Publish(ctx context.Context, in PublishInput) (Ask, *Event,
 	if _, err := tx.ExecContext(ctx, `UPDATE conversations SET last_message_id = ?, last_message_at = ? WHERE id = ?`, messageID, now, conversationID); err != nil {
 		return Ask{}, nil, false, err
 	}
+
+	events := make([]Event, 0, 3)
+	actorID := in.SourceMemberID
+	if convCreated {
+		ts := model.NewTimestamp(now)
+		seq, eventID, payload, err := insertDomainEventTx(ctx, tx, string(model.EventConversationCreated), conversationID, &actorID, nil, model.ConversationCreatedPayload{
+			Conversation: model.Conversation{
+				ID:                conversationID,
+				Kind:              model.ConversationKindDM,
+				DMKey:             &dmKey,
+				CreatedByMemberID: in.SourceMemberID,
+				MemberIDs:         memberIDs,
+				CreatedAt:         ts,
+				UpdatedAt:         ts,
+			},
+			ActorMemberID: in.SourceMemberID,
+		}, now)
+		if err != nil {
+			return Ask{}, nil, false, err
+		}
+		events = append(events, Event{
+			Seq:            seq,
+			EventID:        eventID,
+			Type:           string(model.EventConversationCreated),
+			CompanyID:      ask.CompanyID,
+			ConversationID: conversationID,
+			ActorMemberID:  &actorID,
+			Payload:        payload,
+			Ask:            ask,
+			CreatedAt:      now,
+		})
+	}
+
+	msgSeq, msgEventID, msgPayload, err := insertDomainEventTx(ctx, tx, string(model.EventMessageCreated), conversationID, &actorID, nil, model.MessageCreatedPayload{
+		Message: model.Message{
+			ID:             messageID,
+			ConversationID: conversationID,
+			SenderMemberID: in.SourceMemberID,
+			SenderDeviceID: in.HostDeviceID,
+			ClientMsgID:    in.AskID,
+			Body:           in.Question,
+			Mentions:       []string{},
+			ReplyCount:     0,
+			CreatedAt:      model.NewTimestamp(now),
+		},
+	}, now)
+	if err != nil {
+		return Ask{}, nil, false, err
+	}
+	events = append(events, Event{
+		Seq:            msgSeq,
+		EventID:        msgEventID,
+		Type:           string(model.EventMessageCreated),
+		CompanyID:      ask.CompanyID,
+		ConversationID: conversationID,
+		MessageID:      messageID,
+		ActorMemberID:  &actorID,
+		Payload:        msgPayload,
+		Ask:            ask,
+		CreatedAt:      now,
+	})
+
 	ev, err := insertEvent(ctx, tx, ask, now)
 	if err != nil {
 		return Ask{}, nil, false, err
 	}
+	events = append(events, *ev)
+
 	if err := tx.Commit(); err != nil {
 		return Ask{}, nil, false, err
 	}
-	return ask, ev, true, nil
+	return ask, events, true, nil
 }
 
 func validateAnswer(ask Ask, in AnswerInput) error {

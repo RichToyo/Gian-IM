@@ -105,6 +105,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// 14-16. Messages & Read Cursors
 	mux.Handle("GET /v1/conversations/{id}/messages", authed(s.handleListMessages))
 	mux.Handle("POST /v1/conversations/{id}/messages", authed(s.handleSendMessage))
+	mux.Handle("POST /v1/conversations/{id}/messages/import", authed(s.handleImportMessages))
 	mux.Handle("POST /v1/conversations/{id}/read", authed(s.handleMarkRead))
 
 	// 17. Event Catch-Up
@@ -835,6 +836,104 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusCreated
 	}
 	WriteJSON(w, status, map[string]any{"message": msg})
+}
+
+const maxImportMessagesBatch = 100
+
+type importMessageRequestItem struct {
+	ClientMsgID string   `json:"client_msg_id"`
+	Body        string   `json:"body"`
+	RootID      *string  `json:"root_id"`
+	Mentions    []string `json:"mentions"`
+	AsBotID     *string  `json:"as_bot_id"`
+	CreatedAt   string   `json:"created_at"`
+}
+
+type importMessagesRequest struct {
+	Items []importMessageRequestItem `json:"items"`
+}
+
+func (s *Server) handleImportMessages(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req importMessagesRequest
+	if err := decodeStrictJSON(r.Body, &req); err != nil {
+		WriteError(w, err)
+		return
+	}
+	if len(req.Items) < 1 || len(req.Items) > maxImportMessagesBatch {
+		WriteError(w, model.NewError(model.CodeInvalidArgument, "items must contain between 1 and 100 entries."))
+		return
+	}
+
+	maxCreatedAt := time.Now().UTC().Add(time.Duration(model.TimestampSkewSeconds) * time.Second)
+	botCache := make(map[string]string)
+	storeItems := make([]store.ImportMessageItem, 0, len(req.Items))
+
+	for _, item := range req.Items {
+		if err := model.ValidateClientMsgID(item.ClientMsgID); err != nil {
+			WriteError(w, err)
+			return
+		}
+		if err := model.ValidateMessageBody(item.Body); err != nil {
+			WriteError(w, err)
+			return
+		}
+		if len(item.Mentions) > model.MaxMentionsPerMsg {
+			WriteError(w, model.NewError(model.CodeInvalidArgument, "mentions exceeds maximum of 64 entries."))
+			return
+		}
+		if item.RootID != nil && strings.TrimSpace(*item.RootID) == "" {
+			WriteError(w, model.NewError(model.CodeInvalidArgument, "root_id must be null or a valid message ID."))
+			return
+		}
+		rawCreatedAt := strings.TrimSpace(item.CreatedAt)
+		if rawCreatedAt == "" {
+			WriteError(w, model.NewError(model.CodeInvalidArgument, "created_at is required."))
+			return
+		}
+		parsedCreatedAt, err := time.Parse(time.RFC3339Nano, rawCreatedAt)
+		if err != nil {
+			WriteError(w, model.NewError(model.CodeInvalidArgument, "created_at must be a valid RFC 3339 timestamp."))
+			return
+		}
+		if parsedCreatedAt.UTC().After(maxCreatedAt) {
+			WriteError(w, model.NewError(model.CodeInvalidArgument, "created_at must not be more than 60 seconds in the future."))
+			return
+		}
+
+		actingID := p.Member.ID
+		if item.AsBotID != nil && strings.TrimSpace(*item.AsBotID) != "" {
+			botKey := strings.TrimSpace(*item.AsBotID)
+			if cached, ok := botCache[botKey]; ok {
+				actingID = cached
+			} else {
+				resolved, err := s.resolveActingMemberID(r, p, item.AsBotID)
+				if err != nil {
+					WriteError(w, err)
+					return
+				}
+				botCache[botKey] = resolved
+				actingID = resolved
+			}
+		}
+
+		storeItems = append(storeItems, store.ImportMessageItem{
+			SenderMemberID: actingID,
+			SenderDeviceID: p.Device.ID,
+			ClientMsgID:    item.ClientMsgID,
+			RootID:         item.RootID,
+			Body:           item.Body,
+			Mentions:       item.Mentions,
+			CreatedAt:      parsedCreatedAt.UTC().Truncate(time.Millisecond),
+		})
+	}
+
+	results, err := s.store.ImportMessages(r.Context(), r.PathValue("id"), storeItems)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
 // --- 6.16 POST /v1/conversations/:id/read ---

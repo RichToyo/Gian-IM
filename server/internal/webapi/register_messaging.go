@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/RichToyo/Gian-IM/server/internal/asks"
 	"github.com/RichToyo/Gian-IM/server/internal/attachments"
 	"github.com/RichToyo/Gian-IM/server/internal/id"
 	"github.com/RichToyo/Gian-IM/server/internal/model"
@@ -35,6 +36,7 @@ type messageExtension struct {
 	AlsoSend bool
 	EditedAt *model.Timestamp
 	Message  *model.Message
+	Ask      *Ask
 }
 
 func registerMessaging(mux *http.ServeMux, deps Deps) {
@@ -637,6 +639,17 @@ func (s *messagingServer) webMessage(ctx context.Context, message model.Message,
 			for _, item := range items {
 				out.Attachments = append(out.Attachments, webAttachment(item))
 			}
+		}
+	}
+	if ext.Kind == "ask" {
+		if s.deps.DB != nil {
+			if record, err := asks.NewMySQLStore(s.deps.DB).GetByMessageID(ctx, message.ID); err == nil {
+				wired := wireAsk(record)
+				out.Ask = &wired
+			}
+		} else if ext.Ask != nil {
+			copied := *ext.Ask
+			out.Ask = &copied
 		}
 	}
 	return out

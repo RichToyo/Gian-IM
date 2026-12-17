@@ -1053,6 +1053,127 @@ func (s *MemoryStore) SendMessage(ctx context.Context, in SendMessageInput) (*mo
 	return cloneMessage(msg), true, &ev, nil
 }
 
+func (s *MemoryStore) ImportMessages(_ context.Context, convID string, items []ImportMessageItem) ([]ImportMessageResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	c, ok := s.convs[convID]
+	if !ok {
+		return nil, model.NewError(model.CodeNotFound, "Conversation not found.")
+	}
+
+	origConv := c
+	origParents := make(map[string]model.Message)
+	origConvMsgsLen := len(s.convMsgs[c.ID])
+	insertedMsgIDs := make([]string, 0, len(items))
+	insertedIdempKeys := make([]string, 0, len(items))
+	rollback := func() {
+		for pid, pmsg := range origParents {
+			s.messages[pid] = pmsg
+		}
+		for _, mid := range insertedMsgIDs {
+			delete(s.messages, mid)
+		}
+		for _, key := range insertedIdempKeys {
+			delete(s.msgIdemp, key)
+		}
+		s.convMsgs[c.ID] = s.convMsgs[c.ID][:origConvMsgsLen]
+		s.convs[c.ID] = origConv
+	}
+
+	results := make([]ImportMessageResult, 0, len(items))
+	for _, item := range items {
+		if !s.isMemberInConvLocked(c.ID, item.SenderMemberID) {
+			rollback()
+			return nil, model.NewError(model.CodeNotConversationMember, "Acting member is not a member of this conversation.")
+		}
+
+		idempKey := c.ID + "|" + item.SenderMemberID + "|" + item.ClientMsgID
+		if existingID, exists := s.msgIdemp[idempKey]; exists {
+			existing := s.messages[existingID]
+			if existing.Body == item.Body && equalStrPtr(existing.RootID, item.RootID) {
+				results = append(results, ImportMessageResult{
+					ClientMsgID: item.ClientMsgID,
+					MessageID:   existing.ID,
+					Status:      "existing",
+				})
+				continue
+			}
+			rollback()
+			return nil, model.NewError(model.CodeIdempotencyConflict, "client_msg_id was reused with a different body or root_id.")
+		}
+
+		if item.RootID != nil {
+			parent, exists := s.messages[*item.RootID]
+			if !exists || parent.ConversationID != c.ID {
+				rollback()
+				return nil, model.NewError(model.CodeNotFound, "Parent root_id message not found in conversation.")
+			}
+			if parent.RootID != nil {
+				rollback()
+				return nil, model.NewError(model.CodeInvalidArgument, "Nested thread replies are not allowed; root_id must reference a top-level message.")
+			}
+		}
+
+		mentions := model.DedupStrings(item.Mentions)
+		for _, mid := range mentions {
+			if !s.isMemberInConvLocked(c.ID, mid) {
+				rollback()
+				return nil, model.NewError(model.CodeInvalidArgument, fmt.Sprintf("Mentioned member %q is not in this conversation.", mid))
+			}
+		}
+
+		ts := model.NewTimestamp(item.CreatedAt)
+		msg := model.Message{
+			ID:             id.NewMessageID(),
+			ConversationID: c.ID,
+			SenderMemberID: item.SenderMemberID,
+			SenderDeviceID: item.SenderDeviceID,
+			ClientMsgID:    item.ClientMsgID,
+			RootID:         copyStrPtr(item.RootID),
+			Body:           item.Body,
+			Mentions:       mentions,
+			ReplyCount:     0,
+			CreatedAt:      ts,
+		}
+		s.messages[msg.ID] = msg
+		s.convMsgs[c.ID] = append(s.convMsgs[c.ID], msg.ID)
+		s.msgIdemp[idempKey] = msg.ID
+		insertedMsgIDs = append(insertedMsgIDs, msg.ID)
+		insertedIdempKeys = append(insertedIdempKeys, idempKey)
+
+		if item.RootID != nil {
+			parent := s.messages[*item.RootID]
+			if _, saved := origParents[parent.ID]; !saved {
+				origParents[parent.ID] = parent
+			}
+			parent.ReplyCount++
+			if parent.LastReplyAt == nil || ts.Time.After(parent.LastReplyAt.Time) {
+				tsCopy := ts
+				parent.LastReplyAt = &tsCopy
+			}
+			s.messages[parent.ID] = parent
+		}
+
+		if c.LastMessageAt == nil || ts.Time.After(c.LastMessageAt.Time) ||
+			(ts.Time.Equal(c.LastMessageAt.Time) && (c.LastMessageID == nil || msg.ID > *c.LastMessageID)) {
+			msgIDCopy := msg.ID
+			tsCopy := ts
+			c.LastMessageID = &msgIDCopy
+			c.LastMessageAt = &tsCopy
+		}
+
+		results = append(results, ImportMessageResult{
+			ClientMsgID: item.ClientMsgID,
+			MessageID:   msg.ID,
+			Status:      "created",
+		})
+	}
+
+	s.convs[c.ID] = c
+	return results, nil
+}
+
 func (s *MemoryStore) MarkRead(ctx context.Context, in MarkReadInput) (*model.ReadCursor, *model.Event, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

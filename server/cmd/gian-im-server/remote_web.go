@@ -41,20 +41,28 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 		return fmt.Errorf("initialize web auth: %w", err)
 	}
 	webHandler := webauth.NewHandler(webService)
+	if hub != nil {
+		webHandler.SetWakeSubscriber(hub.SubscribeWake)
+	}
 	adminBackend := webadmin.NewSQLBackend(conn)
-	webStore.SetAdminInviteConsumer(func(ctx context.Context, codeHash string, now time.Time) (string, error) {
+	webStore.SetAdminInviteConsumer(func(ctx context.Context, codeHash string, now time.Time) (string, string, error) {
 		var companyID string
 		err := conn.QueryRowContext(ctx, "SELECT company_id FROM admin_invites WHERE code_hash=? AND purpose=?", codeHash, webadmin.PurposeWebRegister).Scan(&companyID)
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", webauth.ErrInviteInvalid
+			return "", "", webauth.ErrInviteInvalid
 		}
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		if _, err := adminBackend.ConsumeInvite(ctx, companyID, codeHash, webadmin.PurposeWebRegister, now); err != nil {
-			return "", webauth.ErrInviteInvalid
+		invite, err := adminBackend.ConsumeInvite(ctx, companyID, codeHash, webadmin.PurposeWebRegister, now)
+		if err != nil {
+			return "", "", webauth.ErrInviteInvalid
 		}
-		return companyID, nil
+		targetMemberID := ""
+		if invite.TargetMemberID != nil {
+			targetMemberID = strings.TrimSpace(*invite.TargetMemberID)
+		}
+		return companyID, targetMemberID, nil
 	})
 	if apiSrv != nil {
 		if ms, ok := st.(*store.MySQLStore); ok {
@@ -130,10 +138,30 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 	})
 
 	askService := asks.NewService(asks.NewMySQLStore(conn), func(ctx context.Context, event asks.Event) {
-		payload, _ := json.Marshal(map[string]any{"ask": event.Ask})
-		conversationID := event.ConversationID
-		affectedMemberID := event.Ask.TargetMemberID
-		hub.Publish(ctx, model.Event{Seq: event.Seq, Type: model.EventType(event.Type), ConversationID: &conversationID, AffectedMemberID: &affectedMemberID, OccurredAt: model.Timestamp{Time: event.CreatedAt}, Payload: payload})
+		payload := event.Payload
+		if len(payload) == 0 {
+			payload, _ = json.Marshal(map[string]any{"ask": event.Ask})
+		}
+		var convPtr *string
+		if event.ConversationID != "" {
+			conversationID := event.ConversationID
+			convPtr = &conversationID
+		}
+		affected := event.AffectedMemberID
+		if affected == nil && event.Type == "ask.updated" && event.Ask.TargetMemberID != "" {
+			target := event.Ask.TargetMemberID
+			affected = &target
+		}
+		hub.Publish(ctx, model.Event{
+			Seq:              event.Seq,
+			EventID:          event.EventID,
+			Type:             model.EventType(event.Type),
+			ConversationID:   convPtr,
+			ActorMemberID:    event.ActorMemberID,
+			AffectedMemberID: affected,
+			OccurredAt:       model.NewTimestamp(event.CreatedAt),
+			Payload:          payload,
+		})
 	})
 	webapi.RegisterAskRoutes(mux, webapi.AskRouteDeps{
 		Service: askService,

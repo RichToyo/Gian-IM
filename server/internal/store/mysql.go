@@ -1523,6 +1523,125 @@ UPDATE conversations SET last_message_id = ?, last_message_at = ?, updated_at = 
 	return &msg, true, ev, nil
 }
 
+// ImportMessages atomically imports historical messages preserving caller-supplied
+// created_at timestamps (UTC, truncated to milliseconds) without emitting events.
+func (s *MySQLStore) ImportMessages(ctx context.Context, convID string, items []ImportMessageItem) ([]ImportMessageResult, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, wrapDBErr(err)
+	}
+	defer rollbackQuietly(tx)
+
+	conv, err := scanConversation(tx.QueryRowContext(ctx, selectConversationSQL+" WHERE id = ? FOR UPDATE", convID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, model.NewError(model.CodeNotFound, "Conversation not found.")
+	}
+	if err != nil {
+		return nil, wrapDBErr(err)
+	}
+
+	mids, err := loadConversationMemberIDs(ctx, tx, conv.ID)
+	if err != nil {
+		return nil, err
+	}
+	memberSet := toSet(mids)
+
+	results := make([]ImportMessageResult, 0, len(items))
+	for _, item := range items {
+		if _, ok := memberSet[item.SenderMemberID]; !ok {
+			return nil, model.NewError(model.CodeNotConversationMember, "Acting member is not a member of this conversation.")
+		}
+
+		existing, err := scanMessageRow(tx.QueryRowContext(ctx,
+			selectMessageSQL+" WHERE conversation_id = ? AND sender_member_id = ? AND client_msg_id = ?",
+			conv.ID, item.SenderMemberID, item.ClientMsgID,
+		))
+		if err == nil {
+			if existing.Body == item.Body && equalStrPtr(existing.RootID, item.RootID) {
+				results = append(results, ImportMessageResult{
+					ClientMsgID: item.ClientMsgID,
+					MessageID:   existing.ID,
+					Status:      "existing",
+				})
+				continue
+			}
+			return nil, model.NewError(model.CodeIdempotencyConflict, "client_msg_id was reused with a different body or root_id.")
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, wrapDBErr(err)
+		}
+
+		if item.RootID != nil {
+			parent, err := scanMessageRow(tx.QueryRowContext(ctx, selectMessageSQL+" WHERE id = ? AND conversation_id = ? FOR UPDATE", *item.RootID, conv.ID))
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, model.NewError(model.CodeNotFound, "Parent root_id message not found in conversation.")
+			}
+			if err != nil {
+				return nil, wrapDBErr(err)
+			}
+			if parent.RootID != nil {
+				return nil, model.NewError(model.CodeInvalidArgument, "Nested thread replies are not allowed; root_id must reference a top-level message.")
+			}
+		}
+
+		mentions := model.DedupStrings(item.Mentions)
+		for _, mID := range mentions {
+			if _, ok := memberSet[mID]; !ok {
+				return nil, model.NewError(model.CodeInvalidArgument, fmt.Sprintf("Mentioned member %q is not in this conversation.", mID))
+			}
+		}
+		mentionsJSON, err := json.Marshal(mentions)
+		if err != nil {
+			return nil, wrapDBErr(err)
+		}
+
+		createdAt := item.CreatedAt.UTC().Truncate(time.Millisecond)
+		msgID := id.NewMessageID()
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO messages
+  (id, conversation_id, sender_member_id, sender_device_id, client_msg_id, root_id, body, mentions, reply_count, last_reply_at, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)`,
+			msgID, conv.ID, item.SenderMemberID, item.SenderDeviceID,
+			item.ClientMsgID, item.RootID, item.Body, string(mentionsJSON), createdAt,
+		); err != nil {
+			return nil, wrapDBErr(err)
+		}
+
+		if item.RootID != nil {
+			if _, err := tx.ExecContext(ctx, `
+UPDATE messages
+SET reply_count = reply_count + 1,
+    last_reply_at = CASE WHEN last_reply_at IS NULL OR ? > last_reply_at THEN ? ELSE last_reply_at END
+WHERE id = ?`,
+				createdAt, createdAt, *item.RootID,
+			); err != nil {
+				return nil, wrapDBErr(err)
+			}
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+UPDATE conversations
+SET last_message_id = ?, last_message_at = ?
+WHERE id = ?
+  AND (last_message_at IS NULL OR ? > last_message_at OR (? = last_message_at AND ? > last_message_id))`,
+			msgID, createdAt, conv.ID, createdAt, createdAt, msgID,
+		); err != nil {
+			return nil, wrapDBErr(err)
+		}
+
+		results = append(results, ImportMessageResult{
+			ClientMsgID: item.ClientMsgID,
+			MessageID:   msgID,
+			Status:      "created",
+		})
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, wrapDBErr(err)
+	}
+	return results, nil
+}
+
 func (s *MySQLStore) MarkRead(ctx context.Context, in MarkReadInput) (*model.ReadCursor, *model.Event, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

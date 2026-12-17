@@ -122,6 +122,22 @@ type SendMessageInput struct {
 	Mentions       []string
 }
 
+type ImportMessageItem struct {
+	SenderMemberID string
+	SenderDeviceID string
+	ClientMsgID    string
+	RootID         *string
+	Body           string
+	Mentions       []string
+	CreatedAt      time.Time
+}
+
+type ImportMessageResult struct {
+	ClientMsgID string `json:"client_msg_id"`
+	MessageID   string `json:"message_id"`
+	Status      string `json:"status"`
+}
+
 type MarkReadInput struct {
 	ConversationID    string
 	ActingMemberID    string
@@ -187,6 +203,7 @@ type Store interface {
 	// Messages & Read Cursors
 	ListMessages(ctx context.Context, in ListMessagesInput) ([]model.Message, bool, error)
 	SendMessage(ctx context.Context, in SendMessageInput) (*model.Message, bool, *model.Event, error)
+	ImportMessages(ctx context.Context, convID string, items []ImportMessageItem) ([]ImportMessageResult, error)
 	MarkRead(ctx context.Context, in MarkReadInput) (*model.ReadCursor, *model.Event, error)
 
 	// Events & Visibility

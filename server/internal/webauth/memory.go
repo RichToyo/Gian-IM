@@ -18,23 +18,42 @@ type memoryRecovery struct {
 	consumedAt *time.Time
 }
 
+type memoryInvite struct {
+	companyID      string
+	targetMemberID string
+}
+type memoryMember struct {
+	id        string
+	kind      string
+	status    string
+	companyID string
+}
+
 type MemoryStore struct {
 	mu              sync.Mutex
 	companies       map[string]Company
+	members         map[string]memoryMember
 	identities      map[string]Identity
 	setups          map[string]*memorySetup
 	bootstrapTokens map[string]time.Time
-	invites         map[string]string
+	invites         map[string]memoryInvite
 	sessions        map[string]Session
 	recovery        map[string]map[string]*time.Time
 	failures        map[string]int
 	notices         map[string][]SecurityNotice
 	events          []Event
+	latestSeq       uint64
 	unread          map[string]UnreadSummary
 }
 
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{companies: map[string]Company{}, identities: map[string]Identity{}, setups: map[string]*memorySetup{}, bootstrapTokens: map[string]time.Time{}, invites: map[string]string{}, sessions: map[string]Session{}, recovery: map[string]map[string]*time.Time{}, failures: map[string]int{}, notices: map[string][]SecurityNotice{}, unread: map[string]UnreadSummary{}}
+	return &MemoryStore{companies: map[string]Company{}, members: map[string]memoryMember{}, identities: map[string]Identity{}, setups: map[string]*memorySetup{}, bootstrapTokens: map[string]time.Time{}, invites: map[string]memoryInvite{}, sessions: map[string]Session{}, recovery: map[string]map[string]*time.Time{}, failures: map[string]int{}, notices: map[string][]SecurityNotice{}, unread: map[string]UnreadSummary{}}
+}
+
+func (m *MemoryStore) AddMember(id, kind, status, companyID string) {
+	m.mu.Lock()
+	m.members[id] = memoryMember{id: id, kind: kind, status: status, companyID: companyID}
+	m.mu.Unlock()
 }
 
 func (m *MemoryStore) CreateBootstrapToken(token string, expires time.Time) {
@@ -43,13 +62,24 @@ func (m *MemoryStore) CreateBootstrapToken(token string, expires time.Time) {
 	m.mu.Unlock()
 }
 func (m *MemoryStore) CreateInvite(companyID, code string) {
+	m.CreateInviteWithTarget(companyID, code, "")
+}
+func (m *MemoryStore) CreateInviteWithTarget(companyID, code, targetMemberID string) {
 	m.mu.Lock()
-	m.invites[HashToken(strings.ToUpper(code))] = companyID
+	m.invites[HashToken(strings.ToUpper(code))] = memoryInvite{companyID: companyID, targetMemberID: strings.TrimSpace(targetMemberID)}
 	m.mu.Unlock()
 }
 func (m *MemoryStore) AddEvent(event Event) {
 	m.mu.Lock()
 	m.events = append(m.events, event)
+	if event.Seq > m.latestSeq {
+		m.latestSeq = event.Seq
+	}
+	m.mu.Unlock()
+}
+func (m *MemoryStore) SetLatestSeq(seq uint64) {
+	m.mu.Lock()
+	m.latestSeq = seq
 	m.mu.Unlock()
 }
 func (m *MemoryStore) SetUnread(memberID string, summary UnreadSummary) {
@@ -98,12 +128,12 @@ func (m *MemoryStore) VerifyBootstrapToken(_ context.Context, hash string, now t
 func (m *MemoryStore) VerifyInvite(_ context.Context, hash string, now time.Time) (Setup, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	company, ok := m.invites[hash]
+	invite, ok := m.invites[hash]
 	if !ok {
 		return Setup{}, ErrInviteInvalid
 	}
 	delete(m.invites, hash)
-	setup := &memorySetup{Setup: Setup{ID: randomID(), Kind: "registration", CompanyID: company, ExpiresAt: now.Add(SetupExpiry)}}
+	setup := &memorySetup{Setup: Setup{ID: randomID(), Kind: "registration", CompanyID: invite.companyID, TargetMemberID: invite.targetMemberID, ExpiresAt: now.Add(SetupExpiry)}}
 	m.setups[setup.ID] = setup
 	return setup.Setup, nil
 }
@@ -152,7 +182,34 @@ func (m *MemoryStore) CompleteAccount(_ context.Context, setupID string, in Acco
 		role = "owner"
 	}
 	identityID := randomID()
-	identity := Identity{ID: identityID, Company: m.companies[companyID], MemberID: "mem_" + identityID, Role: role, DisplayName: strings.TrimSpace(in.DisplayName), Handle: in.Handle, Email: in.Email, PasswordHash: in.PasswordHash}
+	targetMemberID := ""
+	if setup.Kind == "bootstrap" {
+		targetMemberID = strings.TrimSpace(in.TargetMemberID)
+	} else {
+		targetMemberID = strings.TrimSpace(setup.TargetMemberID)
+	}
+	memberID := "mem_" + identityID
+	var updatedMember memoryMember
+	if targetMemberID != "" {
+		existingMember, ok := m.members[targetMemberID]
+		if !ok || existingMember.kind != "human" || existingMember.status != "active" {
+			return Identity{}, ErrConflict
+		}
+		if existingMember.companyID != "" && existingMember.companyID != companyID {
+			return Identity{}, ErrConflict
+		}
+		for _, existing := range m.identities {
+			if existing.MemberID == targetMemberID {
+				return Identity{}, ErrConflict
+			}
+		}
+		memberID = targetMemberID
+		existingMember.companyID = companyID
+		updatedMember = existingMember
+	} else {
+		updatedMember = memoryMember{id: memberID, kind: "human", status: "active", companyID: companyID}
+	}
+	identity := Identity{ID: identityID, Company: m.companies[companyID], MemberID: memberID, Role: role, DisplayName: strings.TrimSpace(in.DisplayName), Handle: in.Handle, Email: in.Email, PasswordHash: in.PasswordHash}
 	if role == "member" {
 		identity.Identifier = in.Handle
 		identity.NormalizedIdentifier = strings.ToLower(in.Handle)
@@ -162,6 +219,7 @@ func (m *MemoryStore) CompleteAccount(_ context.Context, setupID string, in Acco
 			}
 		}
 	}
+	m.members[memberID] = updatedMember
 	m.identities[identityID] = identity
 	setup.identityID = identityID
 	setup.IdentityID = identityID
@@ -396,7 +454,7 @@ func (m *MemoryStore) RegenerateRecovery(_ context.Context, id, _ string, step i
 func (m *MemoryStore) LatestSeq(_ context.Context, _ string) (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var latest uint64
+	latest := m.latestSeq
 	for _, event := range m.events {
 		if event.Seq > latest {
 			latest = event.Seq
@@ -408,7 +466,7 @@ func (m *MemoryStore) Events(_ context.Context, _ Identity, after uint64, limit 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	events := make([]Event, 0)
-	var latest uint64
+	latest := m.latestSeq
 	for _, event := range m.events {
 		if event.Seq > latest {
 			latest = event.Seq

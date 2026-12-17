@@ -26,15 +26,35 @@ func FromContext(ctx context.Context) (*AuthContext, bool) {
 	return auth, ok
 }
 
+// WakeSubscriber registers a coalesced wake signal channel for a Web session
+// device/member pair and returns an unsubscribe cleanup callback.
+type WakeSubscriber func(deviceID, memberID string) (<-chan struct{}, func())
+
 type Handler struct {
-	service  *Service
-	upgrader websocket.Upgrader
+	service           *Service
+	upgrader          websocket.Upgrader
+	subscribeWake     WakeSubscriber
+	heartbeatInterval time.Duration
 }
 
 func NewHandler(service *Service) *Handler {
-	return &Handler{service: service, upgrader: websocket.Upgrader{ReadBufferSize: 1024, WriteBufferSize: 1024, CheckOrigin: func(*http.Request) bool { return true }}}
+	return &Handler{
+		service:           service,
+		upgrader:          websocket.Upgrader{ReadBufferSize: 1024, WriteBufferSize: 1024, CheckOrigin: func(*http.Request) bool { return true }},
+		heartbeatInterval: 25 * time.Second,
+	}
 }
 func (h *Handler) Service() *Service { return h.service }
+
+// SetWakeSubscriber connects GET /v1/web/ws to an event hub for immediate wake pushes.
+func (h *Handler) SetWakeSubscriber(sub WakeSubscriber) { h.subscribeWake = sub }
+
+// SetHeartbeatInterval overrides the 25s WebSocket keepalive interval (for testing).
+func (h *Handler) SetHeartbeatInterval(d time.Duration) {
+	if d > 0 {
+		h.heartbeatInterval = d
+	}
+}
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	h.RegisterAuthRoutes(mux)
@@ -204,12 +224,13 @@ func (h *Handler) bootstrap(w http.ResponseWriter, r *http.Request) { h.complete
 func (h *Handler) register(w http.ResponseWriter, r *http.Request)  { h.completeAccount(w, r, false) }
 func (h *Handler) completeAccount(w http.ResponseWriter, r *http.Request, bootstrap bool) {
 	var in struct {
-		SetupID     string  `json:"setup_id"`
-		CompanyName string  `json:"company_name"`
-		DisplayName string  `json:"display_name"`
-		Handle      string  `json:"handle"`
-		Email       *string `json:"email"`
-		Password    string  `json:"password"`
+		SetupID        string  `json:"setup_id"`
+		CompanyName    string  `json:"company_name"`
+		DisplayName    string  `json:"display_name"`
+		Handle         string  `json:"handle"`
+		Email          *string `json:"email"`
+		Password       string  `json:"password"`
+		TargetMemberID *string `json:"target_member_id"`
 	}
 	if !decodeJSON(w, r, &in) {
 		return
@@ -219,7 +240,11 @@ func (h *Handler) completeAccount(w http.ResponseWriter, r *http.Request, bootst
 		serviceError(w, ErrValidation)
 		return
 	}
-	identity, err := h.service.CompleteAccount(r.Context(), in.SetupID, AccountInput{CompanyName: in.CompanyName, DisplayName: in.DisplayName, Handle: in.Handle, Email: in.Email, PasswordHash: hash})
+	targetMemberID := ""
+	if bootstrap && in.TargetMemberID != nil {
+		targetMemberID = strings.TrimSpace(*in.TargetMemberID)
+	}
+	identity, err := h.service.CompleteAccount(r.Context(), in.SetupID, AccountInput{CompanyName: in.CompanyName, DisplayName: in.DisplayName, Handle: in.Handle, Email: in.Email, PasswordHash: hash, TargetMemberID: targetMemberID})
 	if err != nil {
 		serviceError(w, err)
 		return
@@ -439,7 +464,14 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 		events = append(events, map[string]any{"seq": event.Seq, "type": event.Type, "conversation_id": event.ConversationID, "message_id": event.MessageID, "data": event.Data, "created_at": formatTime(event.CreatedAt)})
 		next = event.Seq
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": events, "next_seq": next, "latest_seq": latest, "has_more": next < latest})
+	hasMore := next < latest
+	if len(stored) == 0 {
+		if latest > next {
+			next = latest
+		}
+		hasMore = false
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events, "next_seq": next, "latest_seq": latest, "has_more": hasMore})
 }
 func (h *Handler) Unread(ctx context.Context, auth *AuthContext) ([]UnreadSummary, error) {
 	return h.service.store.Unread(ctx, auth.Identity)
@@ -464,15 +496,59 @@ func (h *Handler) webSocket(w http.ResponseWriter, r *http.Request) {
 		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4401, "unauthorized"), time.Now().Add(time.Second))
 		return
 	}
-	ticker := time.NewTicker(25 * time.Second)
-	defer ticker.Stop()
-	for range ticker.C {
-		if _, err := h.service.Authenticate(r.Context(), cookie.Value, true); err != nil {
-			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4401, "unauthorized"), time.Now().Add(time.Second))
-			return
+	var wakeCh <-chan struct{}
+	if h.subscribeWake != nil {
+		var unsubscribe func()
+		wakeCh, unsubscribe = h.subscribeWake(WebDeviceID(auth.Session.ID), auth.Identity.MemberID)
+		defer unsubscribe()
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn.SetReadLimit(64 * 1024)
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
 		}
-		if err := conn.WriteJSON(map[string]any{"type": "wake", "server_time": formatTime(h.service.Now())}); err != nil {
+	}()
+	closeUnauthorized := func() {
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4401, "unauthorized"), time.Now().Add(time.Second))
+	}
+	sendWake := func() bool {
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return conn.WriteJSON(map[string]any{"type": "wake", "server_time": formatTime(h.service.Now())}) == nil
+	}
+	interval := h.heartbeatInterval
+	if interval <= 0 {
+		interval = 25 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
 			return
+		case <-r.Context().Done():
+			return
+		case <-wakeCh:
+			refreshed, err := h.service.Authenticate(r.Context(), cookie.Value, false)
+			if err != nil || refreshed.Session.Restricted {
+				closeUnauthorized()
+				return
+			}
+			if !sendWake() {
+				return
+			}
+		case <-ticker.C:
+			refreshed, err := h.service.Authenticate(r.Context(), cookie.Value, true)
+			if err != nil || refreshed.Session.Restricted {
+				closeUnauthorized()
+				return
+			}
+			if !sendWake() {
+				return
+			}
 		}
 	}
 }

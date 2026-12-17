@@ -50,8 +50,26 @@ func TestAnswerRetryConflictAndAck(t *testing.T) {
 	if _, err := svc.Ack(context.Background(), AckInput{CompanyID: "co", HostDeviceID: "dev", AskID: "ask"}); err != nil {
 		t.Fatalf("ack retry: %v", err)
 	}
-	if len(events) != 3 {
-		t.Fatalf("events=%d want 3", len(events))
+	wantTypes := []string{"conversation.created", "message.created", "ask.updated", "ask.updated", "ask.updated"}
+	if len(events) != len(wantTypes) {
+		t.Fatalf("events=%d want %d (%v)", len(events), len(wantTypes), events)
+	}
+	for i, want := range wantTypes {
+		if events[i].Type != want {
+			t.Fatalf("event[%d].Type=%q want %q", i, events[i].Type, want)
+		}
+	}
+
+	// Second ask in the same DM emits message.created + ask.updated (no duplicate conversation.created).
+	second := testPublish()
+	second.AskID = "ask-2"
+	second.Question = "Rollback?"
+	events = nil
+	if _, created, err := svc.Publish(context.Background(), second); err != nil || !created {
+		t.Fatalf("second publish: created=%v err=%v", created, err)
+	}
+	if len(events) != 2 || events[0].Type != "message.created" || events[1].Type != "ask.updated" {
+		t.Fatalf("second publish events=%+v want [message.created ask.updated]", events)
 	}
 }
 

@@ -2,21 +2,26 @@ package asks
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/RichToyo/Gian-IM/server/internal/id"
+	"github.com/RichToyo/Gian-IM/server/internal/model"
 )
 
 type MemoryStore struct {
-	mu   sync.Mutex
-	asks map[string]Ask
-	seq  uint64
-	now  func() time.Time
+	mu      sync.Mutex
+	asks    map[string]Ask
+	dmConvs map[string]string
+	seq     uint64
+	now     func() time.Time
 }
 
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{asks: make(map[string]Ask), now: func() time.Time { return time.Now().UTC() }}
+	return &MemoryStore{asks: make(map[string]Ask), dmConvs: make(map[string]string), now: func() time.Time { return time.Now().UTC() }}
 }
 
 func memoryKey(companyID, askID string) string { return companyID + "\x00" + askID }
@@ -27,7 +32,7 @@ func cloneAsk(in Ask) Ask {
 	return out
 }
 
-func (s *MemoryStore) Publish(_ context.Context, in PublishInput) (Ask, *Event, bool, error) {
+func (s *MemoryStore) Publish(_ context.Context, in PublishInput) (Ask, []Event, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := memoryKey(in.CompanyID, in.AskID)
@@ -39,19 +44,83 @@ func (s *MemoryStore) Publish(_ context.Context, in PublishInput) (Ask, *Event, 
 		}
 		return cloneAsk(existing), nil, false, nil
 	}
-	now := s.now().UTC()
+	now := s.now().UTC().Truncate(time.Millisecond)
+	dmKey := in.RecipientID + ":" + in.SourceMemberID
+	memberIDs := []string{in.RecipientID, in.SourceMemberID}
+	if in.SourceMemberID < in.RecipientID {
+		dmKey = in.SourceMemberID + ":" + in.RecipientID
+		memberIDs = []string{in.SourceMemberID, in.RecipientID}
+	}
+	convKey := memoryKey(in.CompanyID, dmKey)
+	convID, exists := s.dmConvs[convKey]
+	convCreated := false
+	if !exists {
+		convID = "dm_" + in.AskID
+		s.dmConvs[convKey] = convID
+		convCreated = true
+	}
+	messageID := "msg_" + in.AskID
 	ask := Ask{
-		ID: in.AskID, CompanyID: in.CompanyID, ConversationID: "dm_" + in.AskID,
-		MessageID: "msg_" + in.AskID, BotMemberID: in.SourceMemberID, HostDeviceID: in.HostDeviceID,
+		ID: in.AskID, CompanyID: in.CompanyID, ConversationID: convID,
+		MessageID: messageID, BotMemberID: in.SourceMemberID, HostDeviceID: in.HostDeviceID,
 		TargetMemberID: in.RecipientID, SourceHostLabel: in.SourceHostLabel, Question: in.Question,
 		Description: in.Description, Options: append([]Option(nil), in.Options...), AllowText: in.AllowText,
 		RequiredText: in.RequiredText, Status: StatusPending, ExpiresAt: in.ExpiresAt.UTC(),
 		CreatedAt: now, UpdatedAt: now,
 	}
 	s.asks[key] = ask
+
+	events := make([]Event, 0, 3)
+	actorID := in.SourceMemberID
+	if convCreated {
+		ts := model.NewTimestamp(now)
+		convPayload, _ := json.Marshal(model.ConversationCreatedPayload{
+			Conversation: model.Conversation{
+				ID:                convID,
+				Kind:              model.ConversationKindDM,
+				DMKey:             &dmKey,
+				CreatedByMemberID: in.SourceMemberID,
+				MemberIDs:         memberIDs,
+				CreatedAt:         ts,
+				UpdatedAt:         ts,
+			},
+			ActorMemberID: in.SourceMemberID,
+		})
+		s.seq++
+		events = append(events, Event{
+			Seq: s.seq, EventID: id.NewEventID(), Type: string(model.EventConversationCreated),
+			CompanyID: ask.CompanyID, ConversationID: convID, ActorMemberID: &actorID,
+			Payload: convPayload, Ask: cloneAsk(ask), CreatedAt: now,
+		})
+	}
+	msgPayload, _ := json.Marshal(model.MessageCreatedPayload{
+		Message: model.Message{
+			ID:             messageID,
+			ConversationID: convID,
+			SenderMemberID: in.SourceMemberID,
+			SenderDeviceID: in.HostDeviceID,
+			ClientMsgID:    in.AskID,
+			Body:           in.Question,
+			Mentions:       []string{},
+			ReplyCount:     0,
+			CreatedAt:      model.NewTimestamp(now),
+		},
+	})
 	s.seq++
-	ev := Event{Seq: s.seq, Type: "ask.updated", CompanyID: ask.CompanyID, ConversationID: ask.ConversationID, MessageID: ask.MessageID, Ask: cloneAsk(ask), CreatedAt: now}
-	return cloneAsk(ask), &ev, true, nil
+	events = append(events, Event{
+		Seq: s.seq, EventID: id.NewEventID(), Type: string(model.EventMessageCreated),
+		CompanyID: ask.CompanyID, ConversationID: convID, MessageID: messageID,
+		ActorMemberID: &actorID, Payload: msgPayload, Ask: cloneAsk(ask), CreatedAt: now,
+	})
+	affected := ask.TargetMemberID
+	askPayload, _ := json.Marshal(map[string]any{"ask": ask})
+	s.seq++
+	events = append(events, Event{
+		Seq: s.seq, EventID: id.NewEventID(), Type: "ask.updated",
+		CompanyID: ask.CompanyID, ConversationID: convID, MessageID: messageID,
+		AffectedMemberID: &affected, Payload: askPayload, Ask: cloneAsk(ask), CreatedAt: now,
+	})
+	return cloneAsk(ask), events, true, nil
 }
 
 func (s *MemoryStore) Answer(_ context.Context, in AnswerInput, now time.Time) (Ask, *Event, error) {

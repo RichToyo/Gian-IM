@@ -63,13 +63,14 @@ type Identity struct {
 }
 
 type Setup struct {
-	ID         string
-	Kind       string
-	CompanyID  string
-	InviteID   string
-	IdentityID string
-	Secret     string
-	ExpiresAt  time.Time
+	ID             string
+	Kind           string
+	CompanyID      string
+	InviteID       string
+	TargetMemberID string
+	IdentityID     string
+	Secret         string
+	ExpiresAt      time.Time
 }
 
 type Session struct {
@@ -88,11 +89,12 @@ type Session struct {
 }
 
 type AccountInput struct {
-	CompanyName  string
-	DisplayName  string
-	Handle       string
-	Email        *string
-	PasswordHash string
+	CompanyName    string
+	DisplayName    string
+	Handle         string
+	Email          *string
+	PasswordHash   string
+	TargetMemberID string
 }
 
 type LoginResult struct {

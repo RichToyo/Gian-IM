@@ -12,13 +12,17 @@ import (
 
 type MySQLStore struct {
 	db                 *sql.DB
-	consumeAdminInvite func(context.Context, string, time.Time) (string, error)
+	consumeAdminInvite func(context.Context, string, time.Time) (string, string, error)
 }
 
 func NewMySQLStore(db *sql.DB) *MySQLStore { return &MySQLStore{db: db} }
 
-func (s *MySQLStore) SetAdminInviteConsumer(consume func(context.Context, string, time.Time) (string, error)) {
+func (s *MySQLStore) SetAdminInviteConsumer(consume func(context.Context, string, time.Time) (string, string, error)) {
 	s.consumeAdminInvite = consume
+}
+
+type setupPayload struct {
+	TargetMemberID string `json:"target_member_id,omitempty"`
 }
 
 func (s *MySQLStore) BootstrapRequired(ctx context.Context) (bool, error) {
@@ -70,10 +74,13 @@ func (s *MySQLStore) VerifyInvite(ctx context.Context, hash string, now time.Tim
 	}
 	defer tx.Rollback()
 	var id, company string
-	err = tx.QueryRowContext(ctx, "SELECT id,company_id FROM web_invites WHERE code_hash=? AND purpose='web_registration' AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>? FOR UPDATE", hash, now).Scan(&id, &company)
+	var targetMemberNS sql.NullString
+	err = tx.QueryRowContext(ctx, "SELECT id,company_id,target_member_id FROM web_invites WHERE code_hash=? AND purpose='web_registration' AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>? FOR UPDATE", hash, now).Scan(&id, &company, &targetMemberNS)
+	targetMemberID := strings.TrimSpace(targetMemberNS.String)
 	adminInvite := false
 	if errors.Is(err, sql.ErrNoRows) && s.consumeAdminInvite != nil {
-		company, err = s.consumeAdminInvite(ctx, hash, now)
+		company, targetMemberID, err = s.consumeAdminInvite(ctx, hash, now)
+		targetMemberID = strings.TrimSpace(targetMemberID)
 		if err == nil {
 			adminInvite = true
 		}
@@ -84,8 +91,16 @@ func (s *MySQLStore) VerifyInvite(ctx context.Context, hash string, now time.Tim
 	if err != nil {
 		return Setup{}, err
 	}
-	setup := Setup{ID: randomID(), Kind: "registration", CompanyID: company, InviteID: id, ExpiresAt: now.Add(SetupExpiry)}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO web_setups(id,kind,company_id,invite_id,expires_at) VALUES(?,?,?,?,?)", setup.ID, setup.Kind, company, nullIfEmpty(id), setup.ExpiresAt); err != nil {
+	setup := Setup{ID: randomID(), Kind: "registration", CompanyID: company, InviteID: id, TargetMemberID: targetMemberID, ExpiresAt: now.Add(SetupExpiry)}
+	var payload any
+	if targetMemberID != "" {
+		raw, err := json.Marshal(setupPayload{TargetMemberID: targetMemberID})
+		if err != nil {
+			return Setup{}, err
+		}
+		payload = raw
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO web_setups(id,kind,company_id,invite_id,payload,expires_at) VALUES(?,?,?,?,?,?)", setup.ID, setup.Kind, company, nullIfEmpty(id), payload, setup.ExpiresAt); err != nil {
 		return Setup{}, err
 	}
 	if !adminInvite {
@@ -96,17 +111,7 @@ func (s *MySQLStore) VerifyInvite(ctx context.Context, hash string, now time.Tim
 	return setup, tx.Commit()
 }
 func (s *MySQLStore) GetSetup(ctx context.Context, id string) (Setup, error) {
-	var setup Setup
-	var company, invite, identity, secret sql.NullString
-	err := s.db.QueryRowContext(ctx, "SELECT id,kind,company_id,invite_id,identity_id,secret,expires_at FROM web_setups WHERE id=? AND completed_at IS NULL", id).Scan(&setup.ID, &setup.Kind, &company, &invite, &identity, &secret, &setup.ExpiresAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Setup{}, ErrValidation
-	}
-	setup.CompanyID = company.String
-	setup.InviteID = invite.String
-	setup.IdentityID = identity.String
-	setup.Secret = secret.String
-	return setup, err
+	return scanSetup(s.db.QueryRowContext(ctx, "SELECT id,kind,company_id,invite_id,identity_id,secret,payload,expires_at FROM web_setups WHERE id=? AND completed_at IS NULL", id))
 }
 func (s *MySQLStore) SetSetupSecret(ctx context.Context, id, secret string) error {
 	_, err := s.db.ExecContext(ctx, "UPDATE web_setups SET secret=? WHERE id=? AND completed_at IS NULL", secret, id)
@@ -150,14 +155,37 @@ func (s *MySQLStore) CompleteAccount(ctx context.Context, setupID string, in Acc
 		}
 		role = "owner"
 	}
-	identityID, memberID := randomID(), "mem_"+randomID()
-	baseHandle := in.Handle
-	if len(baseHandle) > 55 {
-		baseHandle = baseHandle[:55]
+	identityID := randomID()
+	targetMemberID := ""
+	if setup.Kind == "bootstrap" {
+		targetMemberID = strings.TrimSpace(in.TargetMemberID)
+	} else {
+		targetMemberID = strings.TrimSpace(setup.TargetMemberID)
+		if targetMemberID == "" && setup.InviteID != "" {
+			var inviteTarget sql.NullString
+			if err := tx.QueryRowContext(ctx, "SELECT target_member_id FROM web_invites WHERE id=?", setup.InviteID).Scan(&inviteTarget); err == nil {
+				targetMemberID = strings.TrimSpace(inviteTarget.String)
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return Identity{}, err
+			}
+		}
 	}
-	memberHandle := baseHandle + "_" + identityID[:8]
-	if _, err := tx.ExecContext(ctx, "INSERT INTO members(id,kind,handle,display_name) VALUES(?,'human',?,?)", memberID, memberHandle, strings.TrimSpace(in.DisplayName)); err != nil {
-		return Identity{}, err
+	memberID := ""
+	if targetMemberID != "" {
+		if err := verifyReusableTargetMemberTx(ctx, tx, companyID, targetMemberID); err != nil {
+			return Identity{}, err
+		}
+		memberID = targetMemberID
+	} else {
+		memberID = "mem_" + randomID()
+		baseHandle := in.Handle
+		if len(baseHandle) > 55 {
+			baseHandle = baseHandle[:55]
+		}
+		memberHandle := baseHandle + "_" + identityID[:8]
+		if _, err := tx.ExecContext(ctx, "INSERT INTO members(id,kind,handle,display_name) VALUES(?,'human',?,?)", memberID, memberHandle, strings.TrimSpace(in.DisplayName)); err != nil {
+			return Identity{}, err
+		}
 	}
 	identifier := in.Handle
 	if role == "owner" {
@@ -167,7 +195,7 @@ func (s *MySQLStore) CompleteAccount(ctx context.Context, setupID string, in Acc
 	if err != nil {
 		return Identity{}, err
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO company_member_roles(company_id,member_id,role) VALUES(?,?,IF(?='owner','Owner','Member'))", companyID, memberID, role); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO company_member_roles(company_id,member_id,role) VALUES(?,?,IF(?='owner','Owner','Member')) ON DUPLICATE KEY UPDATE role=role", companyID, memberID, role); err != nil {
 		return Identity{}, err
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE web_setups SET identity_id=? WHERE id=?", identityID, setupID); err != nil {
@@ -184,10 +212,39 @@ func (s *MySQLStore) CompleteAccount(ctx context.Context, setupID string, in Acc
 	}
 	return s.FindIdentityByID(ctx, identityID)
 }
-func getSetupTx(ctx context.Context, tx *sql.Tx, id string) (Setup, error) {
+func verifyReusableTargetMemberTx(ctx context.Context, tx *sql.Tx, companyID, targetMemberID string) error {
+	var kind, status string
+	err := tx.QueryRowContext(ctx, "SELECT kind,status FROM members WHERE id=? FOR UPDATE", targetMemberID).Scan(&kind, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrConflict
+	}
+	if err != nil {
+		return err
+	}
+	if kind != "human" || status != "active" {
+		return ErrConflict
+	}
+	var otherCompany int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM company_member_roles WHERE member_id=? AND company_id<>?", targetMemberID, companyID).Scan(&otherCompany); err != nil {
+		return err
+	}
+	if otherCompany > 0 {
+		return ErrConflict
+	}
+	var bound int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM web_identities WHERE member_id=? FOR UPDATE", targetMemberID).Scan(&bound); err != nil {
+		return err
+	}
+	if bound > 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+func scanSetup(row interface{ Scan(...any) error }) (Setup, error) {
 	var setup Setup
-	var company, invite, identity, secret sql.NullString
-	err := tx.QueryRowContext(ctx, "SELECT id,kind,company_id,invite_id,identity_id,secret,expires_at FROM web_setups WHERE id=? AND completed_at IS NULL FOR UPDATE", id).Scan(&setup.ID, &setup.Kind, &company, &invite, &identity, &secret, &setup.ExpiresAt)
+	var company, invite, identity, secret, payload sql.NullString
+	err := row.Scan(&setup.ID, &setup.Kind, &company, &invite, &identity, &secret, &payload, &setup.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Setup{}, ErrValidation
 	}
@@ -195,7 +252,17 @@ func getSetupTx(ctx context.Context, tx *sql.Tx, id string) (Setup, error) {
 	setup.InviteID = invite.String
 	setup.IdentityID = identity.String
 	setup.Secret = secret.String
+	if payload.Valid && strings.TrimSpace(payload.String) != "" {
+		var parsed setupPayload
+		if json.Unmarshal([]byte(payload.String), &parsed) == nil {
+			setup.TargetMemberID = strings.TrimSpace(parsed.TargetMemberID)
+		}
+	}
 	return setup, err
+}
+
+func getSetupTx(ctx context.Context, tx *sql.Tx, id string) (Setup, error) {
+	return scanSetup(tx.QueryRowContext(ctx, "SELECT id,kind,company_id,invite_id,identity_id,secret,payload,expires_at FROM web_setups WHERE id=? AND completed_at IS NULL FOR UPDATE", id))
 }
 
 const identitySelect = `SELECT i.id,i.company_id,i.member_id,i.role,COALESCE(i.identifier,''),COALESCE(i.normalized_identifier,''),i.email,i.display_name,i.handle,i.password_hash,COALESCE(i.totp_secret,''),COALESCE(i.totp_pending_secret,''),i.totp_last_step,i.must_rebind_totp,c.name,c.normalized_name,c.logo_url,c.allow_registration,m.avatar_url FROM web_identities i JOIN web_companies c ON c.id=i.company_id JOIN members m ON m.id=i.member_id AND m.status='active' `
@@ -550,7 +617,11 @@ func (s *MySQLStore) LatestSeq(ctx context.Context, _ string) (uint64, error) {
 	return seq, err
 }
 func (s *MySQLStore) Events(ctx context.Context, id Identity, after uint64, limit int) ([]Event, uint64, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT e.seq,e.type,e.conversation_id,JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.message.id')),e.payload,e.occurred_at FROM events e WHERE e.seq>? AND ((e.conversation_id IS NOT NULL AND EXISTS(SELECT 1 FROM conversation_members cm WHERE cm.conversation_id=e.conversation_id AND cm.member_id=?)) OR (e.conversation_id IS NULL AND (e.affected_member_id=? OR e.actor_member_id=?))) ORDER BY e.seq LIMIT ?`, after, id.MemberID, id.MemberID, id.MemberID, limit)
+	latest, err := s.LatestSeq(ctx, id.Company.ID)
+	if err != nil {
+		return nil, 0, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT e.seq,e.type,e.conversation_id,JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.message.id')),e.payload,e.occurred_at FROM events e WHERE e.seq>? AND (e.type='member.updated' OR e.affected_member_id=? OR (e.conversation_id IS NOT NULL AND EXISTS(SELECT 1 FROM conversation_members cm WHERE cm.conversation_id=e.conversation_id AND cm.member_id=?))) ORDER BY e.seq ASC LIMIT ?`, after, id.MemberID, id.MemberID, limit)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -569,8 +640,7 @@ func (s *MySQLStore) Events(ctx context.Context, id Identity, after uint64, limi
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
-	latest, err := s.LatestSeq(ctx, id.Company.ID)
-	return events, latest, err
+	return events, latest, nil
 }
 func (s *MySQLStore) Unread(ctx context.Context, id Identity) ([]UnreadSummary, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT c.id,COUNT(m.id),COALESCE(SUM(JSON_CONTAINS(m.mentions,JSON_QUOTE(?))),0) FROM conversations c JOIN conversation_members cm ON cm.conversation_id=c.id AND cm.member_id=? LEFT JOIN read_cursors rc ON rc.conversation_id=c.id AND rc.member_id=? LEFT JOIN messages mr ON mr.id=rc.last_read_message_id LEFT JOIN messages m ON m.conversation_id=c.id AND m.sender_member_id<>? AND (mr.id IS NULL OR m.created_at>mr.created_at OR (m.created_at=mr.created_at AND m.id>mr.id)) GROUP BY c.id`, id.MemberID, id.MemberID, id.MemberID, id.MemberID)

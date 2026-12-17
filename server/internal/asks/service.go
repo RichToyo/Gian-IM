@@ -39,8 +39,12 @@ func (s *Service) Publish(ctx context.Context, in PublishInput) (Ask, bool, erro
 	if in.RequiredText && !in.AllowText {
 		return Ask{}, false, fmt.Errorf("%w: required_text needs allow_text", ErrValidation)
 	}
-	ask, ev, created, err := s.store.Publish(ctx, in)
-	s.publishEvent(ctx, ev, err)
+	ask, events, created, err := s.store.Publish(ctx, in)
+	if err == nil {
+		for i := range events {
+			s.publishEvent(ctx, &events[i], nil)
+		}
+	}
 	return ask, created, err
 }
 

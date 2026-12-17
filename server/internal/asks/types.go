@@ -2,6 +2,7 @@ package asks
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -92,17 +93,21 @@ type AckInput struct {
 }
 
 type Event struct {
-	Seq            uint64
-	Type           string
-	CompanyID      string
-	ConversationID string
-	MessageID      string
-	Ask            Ask
-	CreatedAt      time.Time
+	Seq              uint64
+	EventID          string
+	Type             string
+	CompanyID        string
+	ConversationID   string
+	MessageID        string
+	ActorMemberID    *string
+	AffectedMemberID *string
+	Payload          json.RawMessage
+	Ask              Ask
+	CreatedAt        time.Time
 }
 
 type Store interface {
-	Publish(context.Context, PublishInput) (Ask, *Event, bool, error)
+	Publish(context.Context, PublishInput) (Ask, []Event, bool, error)
 	Answer(context.Context, AnswerInput, time.Time) (Ask, *Event, error)
 	Pending(context.Context, string, string) ([]Ask, error)
 	Ack(context.Context, AckInput, time.Time) (Ask, *Event, error)
