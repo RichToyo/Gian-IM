@@ -6,7 +6,6 @@ import (
 	"errors"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/RichToyo/Gian-IM/server/internal/id"
 	"github.com/RichToyo/Gian-IM/server/internal/model"
@@ -17,7 +16,9 @@ const adminInvitePurposeDesktopEnrollment = "desktop_enrollment"
 // EnrollDeviceFromAdminInvite atomically validates and consumes a
 // desktop_enrollment row from admin_invites and enrolls the submitted Ed25519
 // device. Invites with any other purpose (such as web_register) are strictly
-// rejected.
+// rejected. Under the single-user company model, desktop enrollment always
+// binds the device to an existing active human member (explicit target, invite
+// issuer, or the company Owner) and never creates a new member.
 func (s *MySQLStore) EnrollDeviceFromAdminInvite(ctx context.Context, in EnrollInput) (*EnrollResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -29,21 +30,20 @@ func (s *MySQLStore) EnrollDeviceFromAdminInvite(ctx context.Context, in EnrollI
 		inviteID       string
 		companyID      string
 		purpose        string
-		targetNameNS   sql.NullString
-		targetHandleNS sql.NullString
 		targetMemberNS sql.NullString
+		issuedByNS     sql.NullString
 		maxUses        int
 		useCount       int
 		expiresAt      time.Time
 		revokedAt      sql.NullTime
 	)
 	err = tx.QueryRowContext(ctx, `
-SELECT id, company_id, purpose, target_name, target_handle, target_member_id,
+SELECT id, company_id, purpose, target_member_id, issued_by,
        max_uses, use_count, expires_at, revoked_at
 FROM admin_invites
 WHERE code_hash = ?
 FOR UPDATE`, in.CodeHash).Scan(
-		&inviteID, &companyID, &purpose, &targetNameNS, &targetHandleNS, &targetMemberNS,
+		&inviteID, &companyID, &purpose, &targetMemberNS, &issuedByNS,
 		&maxUses, &useCount, &expiresAt, &revokedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -78,104 +78,39 @@ FOR UPDATE`, in.CodeHash).Scan(
 	}
 
 	targetMemberID := strings.TrimSpace(targetMemberNS.String)
-	targetHandle := strings.TrimSpace(strings.ToLower(targetHandleNS.String))
-	targetName := strings.TrimSpace(targetNameNS.String)
-
-	var (
-		member  model.Member
-		emitted *model.Event
-	)
-
-	createHuman := func(handle, displayName string) error {
-		memberID := id.NewMemberID()
-		if handle == "" {
-			handle = "desktop-" + strings.ToLower(memberID[len(memberID)-8:])
-		}
-		if err := model.ValidateHandle(handle); err != nil {
-			return err
-		}
-		name := strings.TrimSpace(displayName)
-		if name == "" {
-			name = strings.TrimSpace(in.DeviceLabel)
-		}
-		if name == "" {
-			name = handle
-		}
-		if utf8.RuneCountInString(name) > 128 || len(name) > 128 {
-			name = handle
-		}
-		created := model.Member{
-			ID:          memberID,
-			Kind:        model.MemberKindHuman,
-			Handle:      handle,
-			DisplayName: name,
-			Status:      model.MemberStatusActive,
-			CreatedAt:   model.NewTimestamp(now),
-			UpdatedAt:   model.NewTimestamp(now),
-		}
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO members (id, kind, handle, display_name, status, created_at, updated_at)
-VALUES (?, 'human', ?, ?, 'active', ?, ?)`,
-			created.ID, created.Handle, created.DisplayName, now, now,
-		); err != nil {
-			if isMySQLDupEntry(err) {
-				return model.NewError(model.CodeHandleAlreadyTaken, "Handle is already taken.")
-			}
-			return wrapDBErr(err)
-		}
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO company_member_roles (company_id, member_id, role)
-VALUES (?, ?, 'Member')
-ON DUPLICATE KEY UPDATE role = role`,
-			companyID, created.ID,
-		); err != nil {
-			return wrapDBErr(err)
-		}
-		ev, err := insertEventTx(ctx, tx, model.EventMemberUpdated, nil, nil, nil, model.MemberUpdatedPayload{
-			Member: created,
-			Reason: model.MemberReasonOnboarded,
-		}, now)
-		if err != nil {
-			return err
-		}
-		member = created
-		emitted = ev
-		return nil
+	if targetMemberID == "" {
+		targetMemberID = strings.TrimSpace(issuedByNS.String)
 	}
-
-	switch {
-	case targetMemberID != "":
-		m, err := scanMemberRow(tx.QueryRowContext(ctx, selectMemberSQL+" WHERE id = ? FOR UPDATE", targetMemberID))
+	if targetMemberID == "" {
+		err = tx.QueryRowContext(ctx, `
+SELECT r.member_id
+FROM company_member_roles r
+JOIN members m ON m.id = r.member_id
+WHERE r.company_id = ? AND LOWER(r.role) = 'owner' AND m.kind = 'human' AND m.status = 'active'
+ORDER BY r.created_at ASC, r.member_id ASC
+LIMIT 1`, companyID).Scan(&targetMemberID)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, model.NewError(model.CodeEnrollmentCodeInvalid, "Target member does not exist.")
+			return nil, model.NewError(model.CodeEnrollmentCodeInvalid, "No active company owner found for desktop enrollment.")
 		}
 		if err != nil {
 			return nil, wrapDBErr(err)
 		}
-		if m.Kind != model.MemberKindHuman || m.Status != model.MemberStatusActive {
-			return nil, model.NewError(model.CodeMemberOffboarded, "Target human member is not active.")
-		}
-		member = *m
-	case targetHandle != "":
-		m, err := scanMemberRow(tx.QueryRowContext(ctx, selectMemberSQL+" WHERE handle = ? FOR UPDATE", targetHandle))
-		if errors.Is(err, sql.ErrNoRows) {
-			if err := createHuman(targetHandle, targetName); err != nil {
-				return nil, err
-			}
-		} else if err != nil {
-			return nil, wrapDBErr(err)
-		} else {
-			if m.Kind != model.MemberKindHuman || m.Status != model.MemberStatusActive {
-				return nil, model.NewError(model.CodeHandleAlreadyTaken, "Target handle is not an active human member.")
-			}
-			member = *m
-		}
-	default:
-		if err := createHuman("", targetName); err != nil {
-			return nil, err
-		}
 	}
 
+	m, err := scanMemberRow(tx.QueryRowContext(ctx, selectMemberSQL+" WHERE id = ? FOR UPDATE", targetMemberID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, model.NewError(model.CodeEnrollmentCodeInvalid, "Target member does not exist.")
+	}
+	if err != nil {
+		return nil, wrapDBErr(err)
+	}
+	if m.Kind != model.MemberKindHuman || m.Status != model.MemberStatusActive {
+		return nil, model.NewError(model.CodeMemberOffboarded, "Target human member is not active.")
+	}
+	member := *m
+	var emitted *model.Event
+
+	nowTS := model.NewTimestamp(now)
 	device := model.TrustedDevice{
 		ID:          id.NewDeviceID(),
 		MemberID:    member.ID,
@@ -183,12 +118,13 @@ ON DUPLICATE KEY UPDATE role = role`,
 		Platform:    in.Platform,
 		PublicKey:   in.PublicKey,
 		Status:      model.DeviceStatusActive,
-		CreatedAt:   model.NewTimestamp(now),
+		LastSeenAt:  &nowTS,
+		CreatedAt:   nowTS,
 	}
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO trusted_devices (id, member_id, device_label, platform, public_key, status, enrolled_via_code_id, created_at)
-VALUES (?, ?, ?, ?, ?, 'active', NULL, ?)`,
-		device.ID, device.MemberID, device.DeviceLabel, device.Platform, device.PublicKey, now,
+INSERT INTO trusted_devices (id, member_id, device_label, platform, public_key, status, enrolled_via_code_id, last_seen_at, created_at)
+VALUES (?, ?, ?, ?, ?, 'active', NULL, ?, ?)`,
+		device.ID, device.MemberID, device.DeviceLabel, device.Platform, device.PublicKey, now, now,
 	); err != nil {
 		if isMySQLDupEntry(err) {
 			return nil, model.NewError(model.CodePublicKeyAlreadyRegistered, "Submitted Ed25519 public key is already registered.")

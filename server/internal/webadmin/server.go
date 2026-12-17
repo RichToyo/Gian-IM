@@ -433,6 +433,10 @@ func (s *Server) createInvite(r *http.Request, identity Identity, req CreateInvi
 			req.TargetMemberID = &memberID
 		}
 	}
+	if req.Purpose == PurposeDesktopEnroll && req.TargetMemberID == nil {
+		ownerID := identity.MemberID
+		req.TargetMemberID = &ownerID
+	}
 	if req.Purpose == PurposeDesktopEnroll && req.TargetMemberID != nil {
 		member, err := s.deps.Backend.GetMember(r.Context(), identity.CompanyID, *req.TargetMemberID)
 		if err != nil {
@@ -668,7 +672,7 @@ func memberFilter(r *http.Request) (ListMembersFilter, error) {
 		return ListMembersFilter{}, err
 	}
 	filter := ListMembersFilter{Query: strings.TrimSpace(r.URL.Query().Get("q")), Role: r.URL.Query().Get("role"), Status: r.URL.Query().Get("status"), Cursor: r.URL.Query().Get("cursor"), Limit: limit}
-	if filter.Role != "" && filter.Role != RoleOwner && filter.Role != RoleMember && filter.Role != "bot" {
+	if filter.Role != "" && !strings.EqualFold(filter.Role, RoleOwner) && !strings.EqualFold(filter.Role, RoleMember) && !strings.EqualFold(filter.Role, "bot") {
 		return filter, fail(400, "VALIDATION_ERROR", "role is invalid.")
 	}
 	if filter.Status != "" && filter.Status != "active" && filter.Status != "offboarded" {

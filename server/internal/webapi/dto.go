@@ -32,6 +32,7 @@ const (
 	ErrorValidation         ErrorCode = "VALIDATION_ERROR"
 	ErrorNotFound           ErrorCode = "NOT_FOUND"
 	ErrorConflict           ErrorCode = "CONFLICT"
+	ErrorHandleTaken        ErrorCode = "HANDLE_TAKEN"
 )
 
 type ErrorEnvelope struct {

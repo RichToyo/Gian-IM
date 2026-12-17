@@ -646,6 +646,12 @@ func (s *MySQLStore) UpdateMemberProfile(ctx context.Context, in UpdateMemberPro
 		}
 		member.Metadata = merged
 	}
+	if in.Handle != nil && *in.Handle != member.Handle {
+		if err := model.ValidateHandle(*in.Handle); err != nil {
+			return nil, nil, err
+		}
+		member.Handle = *in.Handle
+	}
 	member.DisplayName = in.DisplayName
 	member.AvatarURL = in.AvatarURL
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -654,8 +660,11 @@ func (s *MySQLStore) UpdateMemberProfile(ctx context.Context, in UpdateMemberPro
 	if trimmed := bytes.TrimSpace(member.Metadata); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 		metaParam = string(trimmed)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE members SET display_name = ?, avatar_url = ?, metadata = ?, updated_at = ? WHERE id = ?`,
-		member.DisplayName, member.AvatarURL, metaParam, now, member.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE members SET handle = ?, display_name = ?, avatar_url = ?, metadata = ?, updated_at = ? WHERE id = ?`,
+		member.Handle, member.DisplayName, member.AvatarURL, metaParam, now, member.ID); err != nil {
+		if isMySQLDupEntry(err) {
+			return nil, nil, model.NewError(model.CodeHandleAlreadyTaken, "Handle is already taken.")
+		}
 		return nil, nil, wrapDBErr(err)
 	}
 	ev, err := insertEventTx(ctx, tx, model.EventMemberUpdated, nil, &member.ID, nil, model.MemberUpdatedPayload{

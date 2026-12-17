@@ -161,6 +161,7 @@ func (o *optionalNullableWebString) UnmarshalJSON(data []byte) error {
 }
 
 type updateWebProfileRequest struct {
+	Handle      optionalNullableWebString `json:"handle"`
 	DisplayName optionalNullableWebString `json:"display_name"`
 	AvatarURL   optionalNullableWebString `json:"avatar_url"`
 	Metadata    json.RawMessage           `json:"metadata"`
@@ -178,8 +179,8 @@ func (s *messagingServer) updateProfile(w http.ResponseWriter, r *http.Request) 
 	}
 	hasMetadata := len(bytes.TrimSpace(req.Metadata)) > 0
 	hasLook := len(bytes.TrimSpace(req.Look)) > 0
-	if !req.DisplayName.Set && !req.AvatarURL.Set && !hasMetadata && !hasLook {
-		writeWebError(w, http.StatusBadRequest, ErrorValidation, "At least one of display_name, avatar_url, metadata, or look must be provided.")
+	if !req.Handle.Set && !req.DisplayName.Set && !req.AvatarURL.Set && !hasMetadata && !hasLook {
+		writeWebError(w, http.StatusBadRequest, ErrorValidation, "At least one of handle, display_name, avatar_url, metadata, or look must be provided.")
 		return
 	}
 
@@ -199,6 +200,20 @@ func (s *messagingServer) updateProfile(w http.ResponseWriter, r *http.Request) 
 	if current == nil {
 		writeWebError(w, http.StatusNotFound, ErrorNotFound, "Member not found.")
 		return
+	}
+
+	var handle *string
+	if req.Handle.Set {
+		if req.Handle.Value == nil {
+			writeWebError(w, http.StatusBadRequest, ErrorValidation, "handle cannot be null.")
+			return
+		}
+		trimmed := strings.TrimSpace(*req.Handle.Value)
+		if err := model.ValidateHandle(trimmed); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		handle = &trimmed
 	}
 
 	displayName := current.DisplayName
@@ -247,6 +262,7 @@ func (s *messagingServer) updateProfile(w http.ResponseWriter, r *http.Request) 
 
 	updated, event, err := s.deps.Store.UpdateMemberProfile(r.Context(), store.UpdateMemberProfileInput{
 		MemberID:    memberID,
+		Handle:      handle,
 		DisplayName: displayName,
 		AvatarURL:   avatarURL,
 		Metadata:    metaPatch,
@@ -256,8 +272,8 @@ func (s *messagingServer) updateProfile(w http.ResponseWriter, r *http.Request) 
 		s.writeStoreError(w, err)
 		return
 	}
-	if s.deps.DB != nil && req.DisplayName.Set {
-		_, _ = s.deps.DB.ExecContext(r.Context(), "UPDATE web_identities SET display_name = ? WHERE member_id = ?", displayName, memberID)
+	if s.deps.DB != nil && (req.DisplayName.Set || req.Handle.Set) {
+		_, _ = s.deps.DB.ExecContext(r.Context(), "UPDATE web_identities SET display_name = ?, handle = ? WHERE member_id = ?", updated.DisplayName, updated.Handle, memberID)
 	}
 	s.publish(r.Context(), event)
 
@@ -994,7 +1010,11 @@ func (s *messagingServer) writeStoreError(w http.ResponseWriter, err error) {
 		case http.StatusNotFound:
 			code = ErrorNotFound
 		case http.StatusConflict:
-			code = ErrorConflict
+			if appErr.Code == model.CodeHandleAlreadyTaken {
+				code = ErrorHandleTaken
+			} else {
+				code = ErrorConflict
+			}
 		case http.StatusInternalServerError:
 			code = ErrorConflict
 		}

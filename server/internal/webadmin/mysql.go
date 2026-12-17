@@ -38,23 +38,33 @@ func (s *SQLBackend) ListMembers(ctx context.Context, companyID string, filter L
 		query := "%" + strings.ToLower(filter.Query) + "%"
 		args = append(args, query, query)
 	}
-	if filter.Role == "bot" {
+	if strings.EqualFold(filter.Role, "bot") {
 		where = append(where, "m.kind = 'bot'")
 	} else if filter.Role != "" {
-		where = append(where, "r.role = ?", filter.Role)
+		where = append(where, "LOWER(COALESCE(r.role, wi.role, '')) = LOWER(?)")
+		args = append(args, filter.Role)
 	}
 	if filter.Status != "" {
-		where = append(where, "m.status = ?", filter.Status)
+		where = append(where, "m.status = ?")
+		args = append(args, filter.Status)
 	}
 	offset, limit, err := cursorPage(filter.Cursor, filter.Limit)
 	if err != nil {
 		return nil, nil, err
 	}
-	args = append(args, limit+1, offset)
-	rows, err := s.DB.QueryContext(ctx, `SELECT m.id,m.kind,m.handle,m.display_name,m.avatar_url,r.role,m.status,
-		(SELECT COUNT(*) FROM trusted_devices d WHERE d.member_id=m.id AND d.status='active')
+	now := s.now()
+	queryArgs := make([]any, 0, len(args)+4)
+	queryArgs = append(queryArgs, now, now)
+	queryArgs = append(queryArgs, args...)
+	queryArgs = append(queryArgs, limit+1, offset)
+	rows, err := s.DB.QueryContext(ctx, `SELECT m.id,m.kind,m.handle,m.display_name,m.avatar_url,LOWER(COALESCE(r.role, wi.role)),m.status,
+		(SELECT COUNT(*) FROM trusted_devices d WHERE d.member_id=m.id AND d.status='active'),
+		(SELECT COUNT(*) FROM web_sessions ws JOIN web_identities wi2 ON wi2.id=ws.identity_id WHERE wi2.company_id=r.company_id AND wi2.member_id=m.id AND ws.revoked_at IS NULL AND ws.expires_at>? AND ws.absolute_expires_at>?),
+		(SELECT MAX(d.last_seen_at) FROM trusted_devices d WHERE d.member_id=m.id),
+		(SELECT MAX(ws.last_active_at) FROM web_sessions ws JOIN web_identities wi3 ON wi3.id=ws.identity_id WHERE wi3.company_id=r.company_id AND wi3.member_id=m.id)
 		FROM company_member_roles r JOIN members m ON m.id=r.member_id
-		WHERE `+strings.Join(where, " AND ")+` ORDER BY m.id LIMIT ? OFFSET ?`, args...)
+		LEFT JOIN web_identities wi ON wi.company_id=r.company_id AND wi.member_id=m.id
+		WHERE `+strings.Join(where, " AND ")+` ORDER BY m.id LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -63,11 +73,13 @@ func (s *SQLBackend) ListMembers(ctx context.Context, companyID string, filter L
 	for rows.Next() {
 		var item AdminMember
 		var avatar, role sql.NullString
-		if err := rows.Scan(&item.Member.ID, &item.Member.Kind, &item.Member.Handle, &item.Member.DisplayName, &avatar, &role, &item.Member.Status, &item.DeviceCount); err != nil {
+		var maxDeviceSeen, maxSessionActive sql.NullTime
+		if err := rows.Scan(&item.Member.ID, &item.Member.Kind, &item.Member.Handle, &item.Member.DisplayName, &avatar, &role, &item.Member.Status, &item.DeviceCount, &item.SessionCount, &maxDeviceSeen, &maxSessionActive); err != nil {
 			return nil, nil, err
 		}
 		item.Member.AvatarURL = nullStringPointer(avatar)
 		item.Member.Role = nullStringPointer(role)
+		item.Member.LastActiveAt = maxNullTimePointer(maxDeviceSeen, maxSessionActive)
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -122,8 +134,10 @@ func (s *SQLBackend) RevokeDevice(ctx context.Context, companyID, deviceID strin
 func (s *SQLBackend) GetMember(ctx context.Context, companyID, memberID string) (Member, error) {
 	var member Member
 	var avatar, role sql.NullString
-	err := s.DB.QueryRowContext(ctx, `SELECT m.id,m.kind,m.handle,m.display_name,m.avatar_url,r.role,m.status
-		FROM company_member_roles r JOIN members m ON m.id=r.member_id WHERE r.company_id=? AND m.id=?`, companyID, memberID).
+	err := s.DB.QueryRowContext(ctx, `SELECT m.id,m.kind,m.handle,m.display_name,m.avatar_url,LOWER(COALESCE(r.role, wi.role)),m.status
+		FROM company_member_roles r JOIN members m ON m.id=r.member_id
+		LEFT JOIN web_identities wi ON wi.company_id=r.company_id AND wi.member_id=m.id
+		WHERE r.company_id=? AND m.id=?`, companyID, memberID).
 		Scan(&member.ID, &member.Kind, &member.Handle, &member.DisplayName, &avatar, &role, &member.Status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Member{}, ErrNotFound
@@ -157,9 +171,9 @@ func (s *SQLBackend) OffboardMember(ctx context.Context, companyID, actorID, mem
 	if status != "active" {
 		return ErrConflict
 	}
-	if role.Valid && role.String == RoleOwner {
+	if role.Valid && strings.EqualFold(role.String, RoleOwner) {
 		var owners int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM company_member_roles r JOIN members m ON m.id=r.member_id WHERE r.company_id=? AND r.role='Owner' AND m.status='active' FOR UPDATE`, companyID).Scan(&owners); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM company_member_roles r JOIN members m ON m.id=r.member_id WHERE r.company_id=? AND LOWER(r.role)='owner' AND m.status='active' FOR UPDATE`, companyID).Scan(&owners); err != nil {
 			return err
 		}
 		if owners <= 1 {
@@ -764,6 +778,21 @@ func nullTimePointer(value sql.NullTime) *string {
 	}
 	copy := formatTime(value.Time)
 	return &copy
+}
+func maxNullTimePointer(a, b sql.NullTime) *string {
+	switch {
+	case a.Valid && b.Valid:
+		if b.Time.After(a.Time) {
+			return nullTimePointer(b)
+		}
+		return nullTimePointer(a)
+	case a.Valid:
+		return nullTimePointer(a)
+	case b.Valid:
+		return nullTimePointer(b)
+	default:
+		return nil
+	}
 }
 func nullableString(value string) any {
 	if value == "" {

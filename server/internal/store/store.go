@@ -53,6 +53,7 @@ type ListMembersFilter struct {
 
 type UpdateMemberProfileInput struct {
 	MemberID    string
+	Handle      *string
 	DisplayName string
 	AvatarURL   *string
 	Look        json.RawMessage

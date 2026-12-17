@@ -191,6 +191,34 @@ func TestWebMembersListPresenceMetadataAndProfilePatch(t *testing.T) {
 	if rec := do(aliceID, http.MethodPatch, "/v1/web/members/me", map[string]any{}); rec.Code != http.StatusBadRequest {
 		t.Fatalf("empty patch: got %d, want 400", rec.Code)
 	}
+
+	// Updating handle works for valid lowercase ASCII.
+	rec = do(aliceID, http.MethodPatch, "/v1/web/members/me", map[string]any{"handle": "alice-new"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch handle: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &profResp)
+	if profResp.Member.Handle != "alice-new" {
+		t.Fatalf("expected handle alice-new, got %q", profResp.Member.Handle)
+	}
+
+	// Invalid handle is rejected with 400.
+	if rec := do(aliceID, http.MethodPatch, "/v1/web/members/me", map[string]any{"handle": "BadHandle!"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid handle: got %d, want 400 (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := do(aliceID, http.MethodPatch, "/v1/web/members/me", map[string]any{"handle": nil}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("null handle: got %d, want 400 (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Handle collision returns 409 HANDLE_TAKEN.
+	rec = do(aliceID, http.MethodPatch, "/v1/web/members/me", map[string]any{"handle": "web-bot"})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate handle: got %d, want 409 (%s)", rec.Code, rec.Body.String())
+	}
+	var errEnv ErrorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &errEnv); err != nil || errEnv.Error.Code != ErrorHandleTaken {
+		t.Fatalf("expected HANDLE_TAKEN error code, got %s", rec.Body.String())
+	}
 }
 
 func TestAskCancelEndpointAndEvent(t *testing.T) {

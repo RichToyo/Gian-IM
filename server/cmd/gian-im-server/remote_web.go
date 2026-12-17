@@ -217,9 +217,10 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 type sqlSessionService struct{ db *sql.DB }
 
 func (s *sqlSessionService) ListSessions(ctx context.Context, companyID, memberID, currentID string) ([]webadmin.WebSession, error) {
+	now := time.Now().UTC()
 	rows, err := s.db.QueryContext(ctx, `SELECT ws.id,wi.member_id,ws.ip,ws.user_agent,ws.created_at,ws.last_active_at,ws.expires_at
 		FROM web_sessions ws JOIN web_identities wi ON wi.id=ws.identity_id
-		WHERE wi.company_id=? AND wi.member_id=? AND ws.revoked_at IS NULL ORDER BY ws.created_at DESC`, companyID, memberID)
+		WHERE wi.company_id=? AND wi.member_id=? AND ws.revoked_at IS NULL AND ws.expires_at>? AND ws.absolute_expires_at>? ORDER BY ws.created_at DESC`, companyID, memberID, now, now)
 	if err != nil {
 		return nil, err
 	}

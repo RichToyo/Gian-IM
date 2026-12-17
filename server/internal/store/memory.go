@@ -446,6 +446,17 @@ func (s *MemoryStore) UpdateMemberProfile(ctx context.Context, in UpdateMemberPr
 		}
 		member.Metadata = merged
 	}
+	if in.Handle != nil && *in.Handle != member.Handle {
+		if err := model.ValidateHandle(*in.Handle); err != nil {
+			return nil, nil, err
+		}
+		if existingID, exists := s.handles[*in.Handle]; exists && existingID != member.ID {
+			return nil, nil, model.NewError(model.CodeHandleAlreadyTaken, "Handle is already taken.")
+		}
+		delete(s.handles, member.Handle)
+		s.handles[*in.Handle] = member.ID
+		member.Handle = *in.Handle
+	}
 	member.DisplayName = in.DisplayName
 	member.AvatarURL = copyStrPtr(in.AvatarURL)
 	now := model.Now()

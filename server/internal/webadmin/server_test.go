@@ -362,7 +362,7 @@ func TestInvitePlaintextOncePurposeAndMaxUses(t *testing.T) {
 func TestInviteDesktopEnrollmentNormalizationAndEmptyFields(t *testing.T) {
 	f := newFixture(t)
 	empty := "   "
-	// Canonical desktop_enrollment with empty optional strings -> normalized to nil
+	// Canonical desktop_enrollment with empty optional strings -> target_name/target_handle nil, target_member_id defaults to owner
 	rec := f.request(t, "POST", "/v1/web/admin/invites", CreateInviteRequest{
 		Purpose:        "desktop_enrollment",
 		TargetName:     &empty,
@@ -375,11 +375,14 @@ func TestInviteDesktopEnrollmentNormalizationAndEmptyFields(t *testing.T) {
 	if created.Invite.Purpose != PurposeDesktopEnroll {
 		t.Fatalf("want purpose %q, got %q", PurposeDesktopEnroll, created.Invite.Purpose)
 	}
-	if created.Invite.TargetName != nil || created.Invite.TargetHandle != nil || created.Invite.TargetMemberID != nil {
-		t.Fatalf("expected empty optional fields to be nil, got %+v", created.Invite)
+	if created.Invite.TargetName != nil || created.Invite.TargetHandle != nil {
+		t.Fatalf("expected empty target_name/target_handle to be nil, got %+v", created.Invite)
+	}
+	if created.Invite.TargetMemberID == nil || *created.Invite.TargetMemberID != "owner-1" {
+		t.Fatalf("expected empty target_member_id to default to owner-1, got %+v", created.Invite)
 	}
 
-	// Legacy desktop_enroll alias normalizes to canonical desktop_enrollment
+	// Legacy desktop_enroll alias normalizes to canonical desktop_enrollment and defaults target_member_id to owner
 	recLegacy := f.request(t, "POST", "/v1/web/admin/invites", CreateInviteRequest{
 		Purpose:    "desktop_enroll",
 		TTLSeconds: 3600,
@@ -388,6 +391,9 @@ func TestInviteDesktopEnrollmentNormalizationAndEmptyFields(t *testing.T) {
 	legacy := decodeResponse[CreateInviteResponse](t, recLegacy)
 	if legacy.Invite.Purpose != PurposeDesktopEnroll {
 		t.Fatalf("want legacy alias normalized to %q, got %q", PurposeDesktopEnroll, legacy.Invite.Purpose)
+	}
+	if legacy.Invite.TargetMemberID == nil || *legacy.Invite.TargetMemberID != "owner-1" {
+		t.Fatalf("expected legacy alias target_member_id to default to owner-1, got %+v", legacy.Invite)
 	}
 
 	// status=unused maps cleanly to active invites

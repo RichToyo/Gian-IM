@@ -373,7 +373,7 @@ func insertSessionTx(ctx context.Context, tx *sql.Tx, s Session) error {
 	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO trusted_devices(id,member_id,device_label,platform,public_key,created_at) VALUES(?,?, 'Remote Web', 'unknown', ?, ?)", WebDeviceID(s.ID), memberID, publicKey, s.CreatedAt); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO trusted_devices(id,member_id,device_label,platform,public_key,last_seen_at,created_at) VALUES(?,?, 'Remote Web', 'unknown', ?, ?, ?)", WebDeviceID(s.ID), memberID, publicKey, s.LastActiveAt, s.CreatedAt); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO web_clients(session_id,member_id,connected_at) VALUES(?,?,?)", s.ID, memberID, s.CreatedAt)
@@ -552,6 +552,7 @@ func (s *MySQLStore) GetSession(ctx context.Context, hash string, now time.Time,
 		if _, err := s.db.ExecContext(ctx, "UPDATE web_sessions SET last_active_at=?,expires_at=? WHERE id=? AND revoked_at IS NULL", session.LastActiveAt, session.ExpiresAt, session.ID); err != nil {
 			return Session{}, Identity{}, err
 		}
+		_, _ = s.db.ExecContext(ctx, "UPDATE trusted_devices SET last_seen_at=? WHERE id=?", session.LastActiveAt, WebDeviceID(session.ID))
 	}
 	identity, err := s.FindIdentityByID(ctx, session.IdentityID)
 	return session, identity, err
