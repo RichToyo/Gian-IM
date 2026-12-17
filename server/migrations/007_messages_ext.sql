@@ -1,6 +1,5 @@
 -- Web messaging extensions. Depends only on the 001 base schema.
 ALTER TABLE messages
-  ADD COLUMN kind VARCHAR(32) NOT NULL DEFAULT 'text' AFTER client_msg_id,
   ADD COLUMN also_send BOOLEAN NOT NULL DEFAULT FALSE AFTER last_reply_at,
   ADD COLUMN edited_at DATETIME(3) NULL AFTER also_send;
 

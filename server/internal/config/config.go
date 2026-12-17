@@ -22,6 +22,9 @@ type Config struct {
 	AdminLoginWindow      time.Duration
 	HeartbeatInterval     time.Duration
 	TrustProxyHeaders     bool
+	AttachmentRoot        string
+	TrustedOrigins        []string
+	WebLocalDevHTTP       bool
 }
 
 func LoadFromEnv() (*Config, error) {
@@ -39,6 +42,9 @@ func LoadFromEnv() (*Config, error) {
 		AdminLoginWindow:      envDuration("GIAN_IM_ADMIN_LOGIN_WINDOW", 15*time.Minute),
 		HeartbeatInterval:     envDuration("GIAN_IM_WS_HEARTBEAT_INTERVAL", 25*time.Second),
 		TrustProxyHeaders:     envBool("GIAN_IM_TRUST_PROXY_HEADERS", false),
+		AttachmentRoot:        envString("GIAN_IM_ATTACHMENT_ROOT", "./data/attachments"),
+		TrustedOrigins:        strings.Split(envString("GIAN_IM_TRUSTED_ORIGINS", "https://gian-remote.fun"), ","),
+		WebLocalDevHTTP:       envBool("GIAN_IM_WEB_LOCAL_DEV_HTTP", false),
 	}
 
 	if cfg.StoreBackend != "mysql" && cfg.StoreBackend != "memory" {

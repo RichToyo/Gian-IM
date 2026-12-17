@@ -18,8 +18,8 @@ func ConfigureAdmin(deps webadmin.Deps) {
 	adminHandler = webadmin.NewServer(deps)
 }
 
-func registerAdmin(mux *http.ServeMux, _ Deps) {
-	mux.HandleFunc("/v1/web/admin/", func(w http.ResponseWriter, r *http.Request) {
+func registerAdmin(mux *http.ServeMux, deps Deps) {
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		adminMu.RLock()
 		handler := adminHandler
 		adminMu.RUnlock()
@@ -30,5 +30,9 @@ func registerAdmin(mux *http.ServeMux, _ Deps) {
 			return
 		}
 		handler.ServeHTTP(w, r)
-	})
+	}))
+	if deps.WebAuthMiddleware != nil {
+		handler = deps.WebAuthMiddleware(handler)
+	}
+	mux.Handle("/v1/web/admin/", handler)
 }

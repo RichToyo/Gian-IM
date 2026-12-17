@@ -8,9 +8,11 @@ import (
 
 	"github.com/RichToyo/Gian-IM/server/internal/model"
 	"github.com/RichToyo/Gian-IM/server/internal/store"
+	"github.com/RichToyo/Gian-IM/server/internal/webauth"
 )
 
 type Deps struct {
+	WebAuth             *webauth.Handler
 	Store               store.Store
 	DB                  *sql.DB
 	WebAuthMiddleware   func(http.Handler) http.Handler

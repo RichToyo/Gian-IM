@@ -10,9 +10,16 @@ import (
 	"time"
 )
 
-type MySQLStore struct{ db *sql.DB }
+type MySQLStore struct {
+	db                 *sql.DB
+	consumeAdminInvite func(context.Context, string, time.Time) (string, error)
+}
 
 func NewMySQLStore(db *sql.DB) *MySQLStore { return &MySQLStore{db: db} }
+
+func (s *MySQLStore) SetAdminInviteConsumer(consume func(context.Context, string, time.Time) (string, error)) {
+	s.consumeAdminInvite = consume
+}
 
 func (s *MySQLStore) BootstrapRequired(ctx context.Context) (bool, error) {
 	var count int
@@ -64,18 +71,27 @@ func (s *MySQLStore) VerifyInvite(ctx context.Context, hash string, now time.Tim
 	defer tx.Rollback()
 	var id, company string
 	err = tx.QueryRowContext(ctx, "SELECT id,company_id FROM web_invites WHERE code_hash=? AND purpose='web_registration' AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>? FOR UPDATE", hash, now).Scan(&id, &company)
-	if errors.Is(err, sql.ErrNoRows) {
+	adminInvite := false
+	if errors.Is(err, sql.ErrNoRows) && s.consumeAdminInvite != nil {
+		company, err = s.consumeAdminInvite(ctx, hash, now)
+		if err == nil {
+			adminInvite = true
+		}
+	}
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrInviteInvalid) {
 		return Setup{}, ErrInviteInvalid
 	}
 	if err != nil {
 		return Setup{}, err
 	}
 	setup := Setup{ID: randomID(), Kind: "registration", CompanyID: company, InviteID: id, ExpiresAt: now.Add(SetupExpiry)}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO web_setups(id,kind,company_id,invite_id,expires_at) VALUES(?,?,?,?,?)", setup.ID, setup.Kind, company, id, setup.ExpiresAt); err != nil {
+	if _, err = tx.ExecContext(ctx, "INSERT INTO web_setups(id,kind,company_id,invite_id,expires_at) VALUES(?,?,?,?,?)", setup.ID, setup.Kind, company, nullIfEmpty(id), setup.ExpiresAt); err != nil {
 		return Setup{}, err
 	}
-	if _, err = tx.ExecContext(ctx, "UPDATE web_invites SET consumed_at=? WHERE id=?", now, id); err != nil {
-		return Setup{}, err
+	if !adminInvite {
+		if _, err = tx.ExecContext(ctx, "UPDATE web_invites SET consumed_at=? WHERE id=?", now, id); err != nil {
+			return Setup{}, err
+		}
 	}
 	return setup, tx.Commit()
 }
@@ -276,8 +292,33 @@ func replaceRecoveryTx(ctx context.Context, tx *sql.Tx, id string, codes []strin
 	return nil
 }
 func insertSessionTx(ctx context.Context, tx *sql.Tx, s Session) error {
-	_, err := tx.ExecContext(ctx, "INSERT INTO web_sessions(id,identity_id,token_hash,csrf_hash,restricted,created_at,last_active_at,expires_at,absolute_expires_at,ip,user_agent) VALUES(?,?,?,?,?,?,?,?,?,?,?)", s.ID, s.IdentityID, s.TokenHash, s.CSRFHash, s.Restricted, s.CreatedAt, s.LastActiveAt, s.ExpiresAt, s.AbsoluteExpiresAt, nullIfEmpty(s.IP), nullIfEmpty(s.UserAgent))
+	if _, err := tx.ExecContext(ctx, "INSERT INTO web_sessions(id,identity_id,token_hash,csrf_hash,restricted,created_at,last_active_at,expires_at,absolute_expires_at,ip,user_agent) VALUES(?,?,?,?,?,?,?,?,?,?,?)", s.ID, s.IdentityID, s.TokenHash, s.CSRFHash, s.Restricted, s.CreatedAt, s.LastActiveAt, s.ExpiresAt, s.AbsoluteExpiresAt, nullIfEmpty(s.IP), nullIfEmpty(s.UserAgent)); err != nil {
+		return err
+	}
+	var memberID string
+	if err := tx.QueryRowContext(ctx, "SELECT member_id FROM web_identities WHERE id=?", s.IdentityID).Scan(&memberID); err != nil {
+		return err
+	}
+	publicKey, err := NewOpaqueToken()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO trusted_devices(id,member_id,device_label,platform,public_key,created_at) VALUES(?,?, 'Remote Web', 'unknown', ?, ?)", WebDeviceID(s.ID), memberID, publicKey, s.CreatedAt); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO web_clients(session_id,member_id,connected_at) VALUES(?,?,?)", s.ID, memberID, s.CreatedAt)
 	return err
+}
+
+func WebDeviceID(sessionID string) string { return "webdev_" + sessionID }
+
+func (s *MySQLStore) WebSenderDeviceID(ctx context.Context, sessionID, memberID string) (string, error) {
+	var persisted string
+	err := s.db.QueryRowContext(ctx, "SELECT session_id FROM web_clients WHERE session_id=? AND member_id=?", sessionID, memberID).Scan(&persisted)
+	if err != nil {
+		return "", err
+	}
+	return WebDeviceID(persisted), nil
 }
 func nullIfEmpty(v string) any {
 	if v == "" {

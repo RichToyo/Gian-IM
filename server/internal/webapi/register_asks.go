@@ -28,10 +28,23 @@ func WebMemberFromRequest(r *http.Request) (WebMember, bool) {
 }
 
 type AskRouteDeps struct {
-	Service    *asks.Service
-	CompanyID  string
-	DeviceAuth func(http.Handler) http.Handler
-	WebAuth    func(http.Handler) http.Handler
+	Service              *asks.Service
+	CompanyID            string
+	CompanyIDFromContext func(context.Context) (string, bool)
+	DeviceAuth           func(http.Handler) http.Handler
+	WebAuth              func(http.Handler) http.Handler
+}
+
+func (d AskRouteDeps) companyID(r *http.Request) string {
+	if member, ok := WebMemberFromRequest(r); ok {
+		return member.CompanyID
+	}
+	if d.CompanyIDFromContext != nil {
+		if companyID, ok := d.CompanyIDFromContext(r.Context()); ok {
+			return companyID
+		}
+	}
+	return d.CompanyID
 }
 
 func registerAsks(_ *http.ServeMux, _ Deps) {}
@@ -81,7 +94,7 @@ func handlePublishAsk(deps AskRouteDeps) http.HandlerFunc {
 		}
 		hostLabel := principal.Device.DeviceLabel
 		ask, created, err := deps.Service.Publish(r.Context(), asks.PublishInput{
-			CompanyID: deps.CompanyID, HostDeviceID: principal.Device.ID, SourceHostLabel: &hostLabel,
+			CompanyID: deps.companyID(r), HostDeviceID: principal.Device.ID, SourceHostLabel: &hostLabel,
 			AskID: req.AskID, RecipientID: req.RecipientID, SourceMemberID: req.SourceMemberID,
 			Question: req.Question, Description: req.Description, Options: options,
 			AllowText: req.AllowText, RequiredText: req.RequiredText, ExpiresAt: expiresAt,
@@ -101,7 +114,7 @@ func handlePublishAsk(deps AskRouteDeps) http.HandlerFunc {
 func handleAnswerAsk(deps AskRouteDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		member, ok := WebMemberFromRequest(r)
-		if !ok || member.CompanyID != deps.CompanyID {
+		if !ok || member.CompanyID != deps.companyID(r) {
 			writeAskError(w, http.StatusUnauthorized, ErrorForbidden, "Web member identity is required.", nil)
 			return
 		}
@@ -110,7 +123,7 @@ func handleAnswerAsk(deps AskRouteDeps) http.HandlerFunc {
 			writeAskError(w, http.StatusBadRequest, ErrorValidation, err.Error(), nil)
 			return
 		}
-		ask, err := deps.Service.Answer(r.Context(), asks.AnswerInput{CompanyID: deps.CompanyID, AskID: r.PathValue("id"), MemberID: member.MemberID, AnswerID: req.AnswerID, OptionID: req.OptionID, Text: req.Text})
+		ask, err := deps.Service.Answer(r.Context(), asks.AnswerInput{CompanyID: deps.companyID(r), AskID: r.PathValue("id"), MemberID: member.MemberID, AnswerID: req.AnswerID, OptionID: req.OptionID, Text: req.Text})
 		if err != nil {
 			writeServiceAskError(w, err, &ask)
 			return
@@ -126,7 +139,7 @@ func handlePendingAsks(deps AskRouteDeps) http.HandlerFunc {
 			writeAskError(w, http.StatusUnauthorized, ErrorForbidden, "Signed device identity is required.", nil)
 			return
 		}
-		list, err := deps.Service.Pending(r.Context(), deps.CompanyID, principal.Device.ID)
+		list, err := deps.Service.Pending(r.Context(), deps.companyID(r), principal.Device.ID)
 		if err != nil {
 			writeServiceAskError(w, err, nil)
 			return
@@ -160,7 +173,7 @@ func handleAckAsk(deps AskRouteDeps) http.HandlerFunc {
 			}
 			answeredAt = &parsed
 		}
-		ask, err := deps.Service.Ack(r.Context(), asks.AckInput{CompanyID: deps.CompanyID, HostDeviceID: principal.Device.ID,
+		ask, err := deps.Service.Ack(r.Context(), asks.AckInput{CompanyID: deps.companyID(r), HostDeviceID: principal.Device.ID,
 			AskID: r.PathValue("id"), Status: req.Status, SelectedOptionID: req.SelectedOptionID,
 			AnswerText: req.AnswerText, AnsweredBy: req.AnsweredBy, AnsweredAt: answeredAt})
 		if err != nil {

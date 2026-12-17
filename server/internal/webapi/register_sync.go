@@ -7,8 +7,8 @@ import (
 )
 
 func registerSync(mux *http.ServeMux, deps Deps) {
-	if handler := webAuthHandler(deps); handler != nil {
-		RegisterSync(mux, handler)
+	if deps.WebAuth != nil {
+		RegisterSync(mux, deps.WebAuth)
 	}
 }
 

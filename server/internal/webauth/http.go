@@ -70,6 +70,21 @@ func (h *Handler) OriginMiddleware(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+func (h *Handler) CheckWrite(r *http.Request) error {
+	if !h.validOrigin(r) {
+		return errors.New("origin does not match a trusted origin")
+	}
+	auth, ok := FromContext(r.Context())
+	if !ok {
+		return errors.New("web authentication is required")
+	}
+	csrf := r.Header.Get("X-CSRF-Token")
+	if csrf == "" || subtle.ConstantTimeCompare([]byte(HashToken(csrf)), []byte(auth.Session.CSRFHash)) != 1 {
+		return errors.New("CSRF token is missing or invalid")
+	}
+	return nil
+}
+
 func (h *Handler) validOrigin(r *http.Request) bool {
 	origin := strings.TrimRight(r.Header.Get("Origin"), "/")
 	if origin == "" {
@@ -351,7 +366,7 @@ func (h *Handler) sessionResponse(ctx context.Context, auth *AuthContext) map[st
 	identity := auth.Identity
 	session := auth.Session
 	csrf := auth.CSRFToken
-	return map[string]any{"session_id": session.ID, "company": map[string]any{"id": identity.Company.ID, "name": identity.Company.Name, "logo_url": identity.Company.LogoURL}, "member": map[string]any{"id": identity.MemberID, "kind": "human", "handle": identity.Handle, "display_name": identity.DisplayName, "avatar_url": identity.AvatarURL, "role": identity.Role, "status": "active"}, "role": identity.Role, "expires_at": formatTime(session.ExpiresAt), "absolute_expires_at": formatTime(session.AbsoluteExpiresAt), "server_time": formatTime(h.service.Now()), "csrf_token": csrf, "capabilities": []string{"reactions", "attachments", "unread", "also_send", "asks", "home", "threads", "search", "edit", "receipts"}, "must_rebind_totp": session.Restricted, "latest_seq": latest}
+	return map[string]any{"session_id": session.ID, "company": map[string]any{"id": identity.Company.ID, "name": identity.Company.Name, "logo_url": identity.Company.LogoURL}, "member": map[string]any{"id": identity.MemberID, "kind": "human", "handle": identity.Handle, "display_name": identity.DisplayName, "avatar_url": identity.AvatarURL, "role": identity.Role, "status": "active"}, "role": identity.Role, "expires_at": formatTime(session.ExpiresAt), "absolute_expires_at": formatTime(session.AbsoluteExpiresAt), "server_time": formatTime(h.service.Now()), "csrf_token": csrf, "capabilities": []string{"reactions", "attachments", "unread", "also_send", "asks"}, "must_rebind_totp": session.Restricted, "latest_seq": latest}
 }
 func (h *Handler) refresh(w http.ResponseWriter, r *http.Request) {
 	auth, _ := FromContext(r.Context())

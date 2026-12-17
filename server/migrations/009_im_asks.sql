@@ -29,9 +29,6 @@ CREATE TABLE im_asks (
   KEY idx_im_asks_target (company_id, target_member_id, status, expires_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-ALTER TABLE messages
-  ADD COLUMN kind VARCHAR(32) NOT NULL DEFAULT 'text' AFTER sender_device_id;
-
 ALTER TABLE events
   MODIFY COLUMN type ENUM(
     'message.created',

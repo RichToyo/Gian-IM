@@ -1,0 +1,272 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/RichToyo/Gian-IM/server/internal/api"
+	"github.com/RichToyo/Gian-IM/server/internal/asks"
+	"github.com/RichToyo/Gian-IM/server/internal/auth"
+	"github.com/RichToyo/Gian-IM/server/internal/config"
+	"github.com/RichToyo/Gian-IM/server/internal/model"
+	"github.com/RichToyo/Gian-IM/server/internal/store"
+	"github.com/RichToyo/Gian-IM/server/internal/webadmin"
+	"github.com/RichToyo/Gian-IM/server/internal/webapi"
+	"github.com/RichToyo/Gian-IM/server/internal/webauth"
+	"github.com/RichToyo/Gian-IM/server/internal/ws"
+)
+
+func registerRemoteWeb(mux *http.ServeMux, st store.Store, conn *sql.DB, verifier *auth.Verifier, hub *ws.Hub, cfg *config.Config) error {
+	if conn == nil {
+		return errors.New("remote web requires GIAN_IM_STORE=mysql")
+	}
+	webStore := webauth.NewMySQLStore(conn)
+	webService, err := webauth.NewService(webStore, webauth.Config{
+		TrustedOrigins: cfg.TrustedOrigins,
+		LocalDevHTTP:   cfg.WebLocalDevHTTP,
+		TrustProxy:     cfg.TrustProxyHeaders,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize web auth: %w", err)
+	}
+	webHandler := webauth.NewHandler(webService)
+	adminBackend := webadmin.NewSQLBackend(conn)
+	webStore.SetAdminInviteConsumer(func(ctx context.Context, codeHash string, now time.Time) (string, error) {
+		var companyID string
+		err := conn.QueryRowContext(ctx, "SELECT company_id FROM admin_invites WHERE code_hash=? AND purpose=?", codeHash, webadmin.PurposeWebRegister).Scan(&companyID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", webauth.ErrInviteInvalid
+		}
+		if err != nil {
+			return "", err
+		}
+		if _, err := adminBackend.ConsumeInvite(ctx, companyID, codeHash, webadmin.PurposeWebRegister, now); err != nil {
+			return "", webauth.ErrInviteInvalid
+		}
+		return companyID, nil
+	})
+	webapi.ConfigureAdmin(webadmin.Deps{
+		Backend:  adminBackend,
+		Sessions: &sqlSessionService{db: conn},
+		Logos:    newFileLogoStore(filepath.Join(cfg.AttachmentRoot, "logos")),
+		Authenticate: func(r *http.Request) (webadmin.Identity, error) {
+			authContext, ok := webauth.FromContext(r.Context())
+			if !ok {
+				return webadmin.Identity{}, webauth.ErrSessionExpired
+			}
+			role := webadmin.RoleMember
+			if authContext.Identity.Role == "owner" {
+				role = webadmin.RoleOwner
+			}
+			return webadmin.Identity{Authenticated: true, CompanyID: authContext.Identity.Company.ID, MemberID: authContext.Identity.MemberID, SessionID: authContext.Session.ID, Role: role}, nil
+		},
+		CheckWrite: func(r *http.Request, _ webadmin.Identity) error {
+			return webHandler.CheckWrite(r)
+		},
+		VerifyTOTP: func(ctx context.Context, identity webadmin.Identity, code string) error {
+			var identityID string
+			if err := conn.QueryRowContext(ctx, "SELECT id FROM web_identities WHERE company_id=? AND member_id=?", identity.CompanyID, identity.MemberID).Scan(&identityID); err != nil {
+				return err
+			}
+			return webService.VerifyTOTP(ctx, identityID, code)
+		},
+	})
+
+	webapi.Register(mux, webapi.Deps{
+		WebAuth:           webHandler,
+		Store:             st,
+		DB:                conn,
+		WebAuthMiddleware: webHandler.Middleware,
+		MemberIDFromContext: func(ctx context.Context) (string, bool) {
+			authContext, ok := webauth.FromContext(ctx)
+			if !ok {
+				return "", false
+			}
+			return authContext.Identity.MemberID, true
+		},
+		PublishEvent:   hub.Publish,
+		AttachmentRoot: cfg.AttachmentRoot,
+		MaxAttachmentBytes: func(ctx context.Context) int64 {
+			authContext, ok := webauth.FromContext(ctx)
+			if !ok {
+				return 25 * 1024 * 1024
+			}
+			settings, err := adminBackend.GetSettings(ctx, authContext.Identity.Company.ID)
+			if err != nil || settings.MaxAttachmentBytes <= 0 {
+				return 25 * 1024 * 1024
+			}
+			return settings.MaxAttachmentBytes
+		},
+		WebSenderDeviceID: func(ctx context.Context, memberID string) (string, error) {
+			authContext, ok := webauth.FromContext(ctx)
+			if !ok {
+				return "", webauth.ErrSessionExpired
+			}
+			return webStore.WebSenderDeviceID(ctx, authContext.Session.ID, memberID)
+		},
+	})
+
+	askService := asks.NewService(asks.NewMySQLStore(conn), func(ctx context.Context, event asks.Event) {
+		payload, _ := json.Marshal(map[string]any{"ask": event.Ask})
+		conversationID := event.ConversationID
+		affectedMemberID := event.Ask.TargetMemberID
+		hub.Publish(ctx, model.Event{Seq: event.Seq, Type: model.EventType(event.Type), ConversationID: &conversationID, AffectedMemberID: &affectedMemberID, OccurredAt: model.Timestamp{Time: event.CreatedAt}, Payload: payload})
+	})
+	webapi.RegisterAskRoutes(mux, webapi.AskRouteDeps{
+		Service: askService,
+		CompanyIDFromContext: func(ctx context.Context) (string, bool) {
+			principal, ok := auth.PrincipalFromContext(ctx)
+			if !ok {
+				return "", false
+			}
+			var companyID string
+			err := conn.QueryRowContext(ctx, "SELECT company_id FROM web_identities WHERE member_id=? ORDER BY id LIMIT 1", principal.Member.ID).Scan(&companyID)
+			return companyID, err == nil
+		},
+		DeviceAuth: func(next http.Handler) http.Handler {
+			return verifier.Middleware(api.WriteError, next)
+		},
+		WebAuth: func(next http.Handler) http.Handler {
+			return webHandler.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				authContext, ok := webauth.FromContext(r.Context())
+				if !ok {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				next.ServeHTTP(w, webapi.WithWebMember(r, webapi.WebMember{CompanyID: authContext.Identity.Company.ID, MemberID: authContext.Identity.MemberID}))
+			}))
+		},
+	})
+	return nil
+}
+
+type sqlSessionService struct{ db *sql.DB }
+
+func (s *sqlSessionService) ListSessions(ctx context.Context, companyID, memberID, currentID string) ([]webadmin.WebSession, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT ws.id,wi.member_id,ws.ip,ws.user_agent,ws.created_at,ws.last_active_at,ws.expires_at
+		FROM web_sessions ws JOIN web_identities wi ON wi.id=ws.identity_id
+		WHERE wi.company_id=? AND wi.member_id=? AND ws.revoked_at IS NULL ORDER BY ws.created_at DESC`, companyID, memberID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []webadmin.WebSession{}
+	for rows.Next() {
+		var item webadmin.WebSession
+		var ip, userAgent sql.NullString
+		var createdAt, lastActiveAt, expiresAt time.Time
+		if err := rows.Scan(&item.ID, &item.MemberID, &ip, &userAgent, &createdAt, &lastActiveAt, &expiresAt); err != nil {
+			return nil, err
+		}
+		item.DeviceLabel = "Remote Web"
+		item.IP = nullableString(ip)
+		item.UserAgent = nullableString(userAgent)
+		item.CreatedAt = createdAt.UTC().Format(time.RFC3339Nano)
+		item.LastActiveAt = lastActiveAt.UTC().Format(time.RFC3339Nano)
+		item.ExpiresAt = expiresAt.UTC().Format(time.RFC3339Nano)
+		item.Current = item.ID == currentID
+		result = append(result, item)
+	}
+	return result, rows.Err()
+}
+
+func (s *sqlSessionService) RevokeSession(ctx context.Context, companyID, sessionID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE web_sessions ws JOIN web_identities wi ON wi.id=ws.identity_id
+		SET ws.revoked_at=UTC_TIMESTAMP(3) WHERE wi.company_id=? AND ws.id=? AND ws.revoked_at IS NULL`, companyID, sessionID)
+	return err
+}
+
+func (s *sqlSessionService) RevokeMemberSessions(ctx context.Context, companyID, memberID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE web_sessions ws JOIN web_identities wi ON wi.id=ws.identity_id
+		SET ws.revoked_at=UTC_TIMESTAMP(3) WHERE wi.company_id=? AND wi.member_id=? AND ws.revoked_at IS NULL`, companyID, memberID)
+	return err
+}
+
+func (s *sqlSessionService) RevokeAllSessions(ctx context.Context, companyID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE web_sessions ws JOIN web_identities wi ON wi.id=ws.identity_id
+		SET ws.revoked_at=UTC_TIMESTAMP(3) WHERE wi.company_id=? AND ws.revoked_at IS NULL`, companyID)
+	return err
+}
+
+func nullableString(value sql.NullString) *string {
+	if !value.Valid {
+		return nil
+	}
+	return &value.String
+}
+
+type fileLogoStore struct{ root string }
+
+func newFileLogoStore(root string) *fileLogoStore { return &fileLogoStore{root: root} }
+
+func (s *fileLogoStore) Save(_ context.Context, companyID, contentType string, data []byte) (string, error) {
+	extensions := map[string]string{"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/svg+xml": ".svg"}
+	extension, ok := extensions[contentType]
+	if !ok {
+		return "", errors.New("unsupported logo content type")
+	}
+	if err := os.MkdirAll(s.root, 0o700); err != nil {
+		return "", err
+	}
+	name := logoName(companyID) + extension
+	tmp, err := os.CreateTemp(s.root, ".logo-*")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpName, filepath.Join(s.root, name)); err != nil {
+		return "", err
+	}
+	return "/v1/web/logos/" + name, nil
+}
+
+func (s *fileLogoStore) Delete(_ context.Context, companyID string) error {
+	matches, err := filepath.Glob(filepath.Join(s.root, logoName(companyID)+".*"))
+	if err != nil {
+		return err
+	}
+	for _, match := range matches {
+		if err := os.Remove(match); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func logoName(companyID string) string {
+	digest := sha256.Sum256([]byte(companyID))
+	return hex.EncodeToString(digest[:16])
+}
+
+func registerLogoRoutes(mux *http.ServeMux, root string) {
+	mux.HandleFunc("GET /v1/web/logos/{name}", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		if name == "" || name != filepath.Base(name) || strings.HasPrefix(name, ".") {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeFile(w, r, filepath.Join(root, "logos", name))
+	})
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log"
 	"net"
@@ -34,16 +35,32 @@ func main() {
 		}
 	}
 
+	if len(os.Args) > 1 {
+		if len(os.Args) != 2 || os.Args[1] != "owner-init" {
+			log.Fatalf("usage: %s [owner-init]", os.Args[0])
+		}
+		conn, err := db.Open(context.Background(), cfg.MySQLDSN)
+		if err != nil {
+			log.Fatalf("database connection failed: %v", err)
+		}
+		defer conn.Close()
+		if err := runOwnerInit(context.Background(), conn, os.Stdout); err != nil {
+			log.Fatalf("owner initialization failed: %v", err)
+		}
+		return
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var st store.Store
+	var sqlDB *sql.DB
 	switch cfg.StoreBackend {
 	case "memory":
 		st = store.NewMemoryStore()
 		log.Printf("gian-im-server: using in-memory store (non-persistent mode)")
 	default:
-		sqlDB, err := db.Open(ctx, cfg.MySQLDSN)
+		sqlDB, err = db.Open(ctx, cfg.MySQLDSN)
 		if err != nil {
 			log.Fatalf("database connection failed: %v", err)
 		}
@@ -80,6 +97,10 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
+	if err := registerRemoteWeb(mux, st, sqlDB, verifier, hub, cfg); err != nil {
+		log.Fatalf("remote web initialization failed: %v", err)
+	}
+	registerLogoRoutes(mux, cfg.AttachmentRoot)
 	apiSrv.RegisterRoutes(mux)
 	adminWebHandler.RegisterRoutes(mux)
 
