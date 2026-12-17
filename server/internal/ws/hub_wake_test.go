@@ -95,3 +95,34 @@ func TestHubSubscribeWakeDeliveryAndCleanup(t *testing.T) {
 		t.Fatalf("subscriber count = %d, want 0", hub.WakeSubscriberCount())
 	}
 }
+
+func TestHubIsDeviceConnected(t *testing.T) {
+	var nilHub *Hub
+	if nilHub.IsDeviceConnected("dev-1") {
+		t.Fatal("nil hub should report false")
+	}
+
+	hub := NewHub(store.NewMemoryStore(), 25*time.Second)
+	if hub.IsDeviceConnected("") || hub.IsDeviceConnected("dev-1") {
+		t.Fatal("empty/unknown device should be offline")
+	}
+
+	c := &client{deviceID: "dev-1", memberID: "mem-1", closedCh: make(chan struct{})}
+	hub.register(c)
+	if !hub.IsDeviceConnected("dev-1") {
+		t.Fatal("registered desktop client should be online")
+	}
+	hub.unregister(c)
+	if hub.IsDeviceConnected("dev-1") {
+		t.Fatal("unregistered desktop client should be offline")
+	}
+
+	_, unsub := hub.SubscribeWake("webdev_sess1", "mem-1")
+	if !hub.IsDeviceConnected("webdev_sess1") {
+		t.Fatal("active wake subscriber should be online")
+	}
+	unsub()
+	if hub.IsDeviceConnected("webdev_sess1") {
+		t.Fatal("unsubscribed wake subscriber should be offline")
+	}
+}

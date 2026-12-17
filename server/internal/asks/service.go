@@ -82,6 +82,9 @@ func (s *Service) Ack(ctx context.Context, in AckInput) (Ask, error) {
 }
 
 func (s *Service) Cancel(ctx context.Context, companyID, hostDeviceID, askID string) (Ask, error) {
+	if s.store == nil || strings.TrimSpace(companyID) == "" || strings.TrimSpace(hostDeviceID) == "" || strings.TrimSpace(askID) == "" {
+		return Ask{}, fmt.Errorf("%w: company, device and ask ids are required", ErrValidation)
+	}
 	ask, ev, err := s.store.Cancel(ctx, companyID, hostDeviceID, askID, s.now().UTC())
 	s.publishEvent(ctx, ev, err)
 	return ask, err

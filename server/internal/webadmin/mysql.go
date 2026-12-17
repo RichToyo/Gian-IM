@@ -14,8 +14,9 @@ import (
 )
 
 type SQLBackend struct {
-	DB  *sql.DB
-	Now func() time.Time
+	DB                *sql.DB
+	Now               func() time.Time
+	IsDeviceConnected func(string) bool
 }
 
 func NewSQLBackend(db *sql.DB) *SQLBackend {
@@ -543,8 +544,9 @@ func (s *SQLBackend) RemoveChannelMember(ctx context.Context, companyID, channel
 
 func (s *SQLBackend) ListBots(ctx context.Context, companyID string) ([]Bot, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT m.id,m.handle,m.display_name,m.avatar_url,m.status,m.owner_member_id,m.host_device_id,m.host_label,
-		COALESCE(p.allowed,FALSE),COALESCE(p.pending,FALSE)
+		d.last_seen_at,COALESCE(p.allowed,FALSE),COALESCE(p.pending,FALSE)
 		FROM company_member_roles r JOIN members m ON m.owner_member_id=r.member_id AND m.kind='bot'
+		LEFT JOIN trusted_devices d ON d.id=m.host_device_id
 		LEFT JOIN admin_bot_external_channels p ON p.company_id=r.company_id AND p.bot_id=m.id
 		WHERE r.company_id=? ORDER BY m.id`, companyID)
 	if err != nil {
@@ -555,7 +557,8 @@ func (s *SQLBackend) ListBots(ctx context.Context, companyID string) ([]Bot, err
 	for rows.Next() {
 		var bot Bot
 		var avatar, owner, host, label sql.NullString
-		if err := rows.Scan(&bot.Member.ID, &bot.Member.Handle, &bot.Member.DisplayName, &avatar, &bot.Member.Status, &owner, &host, &label, &bot.ExternalChannelsAllowed, &bot.ExternalChannelsPending); err != nil {
+		var lastSeen sql.NullTime
+		if err := rows.Scan(&bot.Member.ID, &bot.Member.Handle, &bot.Member.DisplayName, &avatar, &bot.Member.Status, &owner, &host, &label, &lastSeen, &bot.ExternalChannelsAllowed, &bot.ExternalChannelsPending); err != nil {
 			return nil, err
 		}
 		bot.Member.Kind = "bot"
@@ -565,8 +568,14 @@ func (s *SQLBackend) ListBots(ctx context.Context, companyID string) ([]Bot, err
 		bot.HostLabel = label.String
 		bot.Member.HostDeviceID = nullStringPointer(host)
 		bot.Member.HostLabel = nullStringPointer(label)
-		bot.Presence = "unknown"
-		bot.Member.Presence = "unknown"
+		bot.LastActiveAt = nullTimePointer(lastSeen)
+		bot.Member.LastActiveAt = bot.LastActiveAt
+		presence := "offline"
+		if bot.HostDeviceID != "" && s.IsDeviceConnected != nil && s.IsDeviceConnected(bot.HostDeviceID) {
+			presence = "online"
+		}
+		bot.Presence = presence
+		bot.Member.Presence = presence
 		items = append(items, bot)
 	}
 	return items, rows.Err()

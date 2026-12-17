@@ -439,16 +439,13 @@ func (s *MemoryStore) UpdateMemberProfile(ctx context.Context, in UpdateMemberPr
 	if !ok || member.Kind != model.MemberKindHuman || member.Status != model.MemberStatusActive {
 		return nil, nil, model.NewError(model.CodeNotFound, "Member not found.")
 	}
-	metadata := map[string]any{}
-	if len(member.Metadata) > 0 {
-		_ = json.Unmarshal(member.Metadata, &metadata)
+	if len(in.Metadata) > 0 || len(in.Look) > 0 {
+		merged, err := mergeMetadataObject(member.Metadata, in.Metadata, in.Look)
+		if err != nil {
+			return nil, nil, err
+		}
+		member.Metadata = merged
 	}
-	var look any
-	if err := json.Unmarshal(in.Look, &look); err != nil {
-		return nil, nil, model.NewError(model.CodeInvalidArgument, "look_json must be a JSON object.")
-	}
-	metadata["look"] = look
-	member.Metadata, _ = json.Marshal(metadata)
 	member.DisplayName = in.DisplayName
 	member.AvatarURL = copyStrPtr(in.AvatarURL)
 	now := model.Now()
@@ -489,6 +486,46 @@ func (s *MemoryStore) OnboardBot(ctx context.Context, in OnboardBotInput) (*mode
 	ev := s.appendEventLocked(model.EventMemberUpdated, nil, &ownerID, nil, model.MemberUpdatedPayload{
 		Member: *cloneMember(bot),
 		Reason: model.MemberReasonOnboarded,
+	}, now)
+	return cloneMember(bot), &ev, nil
+}
+
+func (s *MemoryStore) UpdateBot(ctx context.Context, in UpdateBotInput) (*model.Member, *model.Event, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	bot, ok := s.members[in.BotID]
+	if !ok || bot.Kind != model.MemberKindBot {
+		return nil, nil, model.NewError(model.CodeBotNotFound, "Bot not found.")
+	}
+	if bot.HostDeviceID == nil || *bot.HostDeviceID != in.HostDeviceID {
+		return nil, nil, model.NewError(model.CodeBotHostMismatch, "Bot is hosted on a different trusted device.")
+	}
+	if bot.Status != model.MemberStatusActive {
+		return nil, nil, model.NewError(model.CodeBotOffboarded, "Bot has been offboarded.")
+	}
+	if in.HasDisplayName {
+		bot.DisplayName = in.DisplayName
+	}
+	if in.HasAvatarURL {
+		bot.AvatarURL = copyStrPtr(in.AvatarURL)
+	}
+	if in.HasHostLabel {
+		label := in.HostLabel
+		bot.HostLabel = &label
+	}
+	if in.HasMetadata {
+		merged, err := mergeMetadataObject(bot.Metadata, in.Metadata, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		bot.Metadata = merged
+	}
+	now := model.Now()
+	bot.UpdatedAt = now
+	s.members[bot.ID] = bot
+	ev := s.appendEventLocked(model.EventMemberUpdated, nil, bot.OwnerMemberID, nil, model.MemberUpdatedPayload{
+		Member: *cloneMember(bot),
+		Reason: model.MemberReasonProfileUpdated,
 	}, now)
 	return cloneMember(bot), &ev, nil
 }

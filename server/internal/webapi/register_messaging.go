@@ -1,6 +1,7 @@
 package webapi
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/RichToyo/Gian-IM/server/internal/asks"
 	"github.com/RichToyo/Gian-IM/server/internal/attachments"
+	"github.com/RichToyo/Gian-IM/server/internal/auth"
 	"github.com/RichToyo/Gian-IM/server/internal/id"
 	"github.com/RichToyo/Gian-IM/server/internal/model"
 	"github.com/RichToyo/Gian-IM/server/internal/reactions"
@@ -44,8 +46,10 @@ func registerMessaging(mux *http.ServeMux, deps Deps) {
 	if deps.DB != nil && deps.AttachmentRoot != "" {
 		s.attachments, _ = attachments.NewService(attachments.NewMySQLRepository(deps.DB), attachments.Options{RootDir: deps.AttachmentRoot, MaxBytes: deps.MaxAttachmentBytes})
 	}
-	if deps.DB != nil {
-		s.reactions = reactions.NewService(reactions.NewMySQLRepository(deps.DB), s.emitReaction)
+	if deps.Reactions != nil {
+		s.reactions = deps.Reactions
+	} else if deps.DB != nil {
+		s.reactions = NewReactionService(deps.DB, s.publishValue)
 	}
 	wrap := func(h http.HandlerFunc) http.Handler {
 		if deps.WebAuthMiddleware != nil {
@@ -53,6 +57,8 @@ func registerMessaging(mux *http.ServeMux, deps Deps) {
 		}
 		return h
 	}
+	mux.Handle("GET /v1/web/members", wrap(s.listMembers))
+	mux.Handle("PATCH /v1/web/members/me", wrap(s.updateProfile))
 	mux.Handle("GET /v1/web/conversations", wrap(s.listConversations))
 	mux.Handle("POST /v1/web/conversations", wrap(s.createConversation))
 	mux.Handle("POST /v1/web/conversations/dm", wrap(s.createDM))
@@ -85,6 +91,264 @@ func (s *messagingServer) requireMember(w http.ResponseWriter, r *http.Request) 
 		writeWebError(w, http.StatusUnauthorized, ErrorSessionExpired, "An active Web session is required.")
 	}
 	return memberID, ok && memberID != ""
+}
+
+func (s *messagingServer) companyID(ctx context.Context) string {
+	if s.deps.CompanyIDFromContext == nil {
+		return ""
+	}
+	companyID, _ := s.deps.CompanyIDFromContext(ctx)
+	return strings.TrimSpace(companyID)
+}
+
+func (s *messagingServer) listMembers(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireMember(w, r); !ok {
+		return
+	}
+	q := r.URL.Query()
+	var filter store.ListMembersFilter
+	if kindStr := q.Get("kind"); kindStr != "" {
+		k := model.MemberKind(kindStr)
+		if k != model.MemberKindHuman && k != model.MemberKindBot {
+			writeWebError(w, http.StatusBadRequest, ErrorValidation, "kind must be 'human' or 'bot'.")
+			return
+		}
+		filter.Kind = &k
+	}
+	if statusStr := q.Get("status"); statusStr != "" {
+		st := model.MemberStatus(statusStr)
+		if st != model.MemberStatusActive && st != model.MemberStatusOffboarded {
+			writeWebError(w, http.StatusBadRequest, ErrorValidation, "status must be 'active' or 'offboarded'.")
+			return
+		}
+		filter.Status = &st
+	}
+
+	var (
+		members []model.Member
+		roles   map[string]*string
+		err     error
+	)
+	if companyID := s.companyID(r.Context()); s.deps.DB != nil && companyID != "" {
+		members, roles, err = s.listMembersSQL(r.Context(), companyID, filter)
+	} else {
+		members, err = s.deps.Store.ListMembers(r.Context(), filter)
+	}
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeWebJSON(w, http.StatusOK, MembersResponse{Members: s.enrichWebMembers(r.Context(), members, roles)})
+}
+
+type optionalNullableWebString struct {
+	Set   bool
+	Value *string
+}
+
+func (o *optionalNullableWebString) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		o.Value = nil
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	o.Value = &s
+	return nil
+}
+
+type updateWebProfileRequest struct {
+	DisplayName optionalNullableWebString `json:"display_name"`
+	AvatarURL   optionalNullableWebString `json:"avatar_url"`
+	Metadata    json.RawMessage           `json:"metadata"`
+	Look        json.RawMessage           `json:"look"`
+}
+
+func (s *messagingServer) updateProfile(w http.ResponseWriter, r *http.Request) {
+	memberID, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	var req updateWebProfileRequest
+	if !decodeWebJSONLimit(w, r, &req, auth.MaxRequestBodyBytes) {
+		return
+	}
+	hasMetadata := len(bytes.TrimSpace(req.Metadata)) > 0
+	hasLook := len(bytes.TrimSpace(req.Look)) > 0
+	if !req.DisplayName.Set && !req.AvatarURL.Set && !hasMetadata && !hasLook {
+		writeWebError(w, http.StatusBadRequest, ErrorValidation, "At least one of display_name, avatar_url, metadata, or look must be provided.")
+		return
+	}
+
+	var current *model.Member
+	all, err := s.deps.Store.ListMembers(r.Context(), store.ListMembersFilter{})
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	for i := range all {
+		if all[i].ID == memberID {
+			copyMember := all[i]
+			current = &copyMember
+			break
+		}
+	}
+	if current == nil {
+		writeWebError(w, http.StatusNotFound, ErrorNotFound, "Member not found.")
+		return
+	}
+
+	displayName := current.DisplayName
+	if req.DisplayName.Set {
+		if req.DisplayName.Value == nil {
+			writeWebError(w, http.StatusBadRequest, ErrorValidation, "display_name cannot be null.")
+			return
+		}
+		if err := model.ValidateDisplayName(*req.DisplayName.Value); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		displayName = strings.TrimSpace(*req.DisplayName.Value)
+	}
+
+	avatarURL := current.AvatarURL
+	if req.AvatarURL.Set {
+		if req.AvatarURL.Value != nil && len(*req.AvatarURL.Value) > 512 {
+			writeWebError(w, http.StatusBadRequest, ErrorValidation, "avatar_url must be at most 512 characters.")
+			return
+		}
+		avatarURL = req.AvatarURL.Value
+	}
+
+	var metaPatch json.RawMessage
+	if hasMetadata {
+		trimmed := bytes.TrimSpace(req.Metadata)
+		var obj map[string]any
+		if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+			writeWebError(w, http.StatusBadRequest, ErrorValidation, "metadata must be a JSON object.")
+			return
+		}
+		metaPatch = trimmed
+	}
+
+	var lookPatch json.RawMessage
+	if hasLook {
+		trimmed := bytes.TrimSpace(req.Look)
+		var obj map[string]any
+		if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+			writeWebError(w, http.StatusBadRequest, ErrorValidation, "look must be a JSON object.")
+			return
+		}
+		lookPatch = trimmed
+	}
+
+	updated, event, err := s.deps.Store.UpdateMemberProfile(r.Context(), store.UpdateMemberProfileInput{
+		MemberID:    memberID,
+		DisplayName: displayName,
+		AvatarURL:   avatarURL,
+		Metadata:    metaPatch,
+		Look:        lookPatch,
+	})
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if s.deps.DB != nil && req.DisplayName.Set {
+		_, _ = s.deps.DB.ExecContext(r.Context(), "UPDATE web_identities SET display_name = ? WHERE member_id = ?", displayName, memberID)
+	}
+	s.publish(r.Context(), event)
+
+	var role *string
+	if companyID := s.companyID(r.Context()); s.deps.DB != nil && companyID != "" {
+		var rVal sql.NullString
+		if err := s.deps.DB.QueryRowContext(r.Context(), `SELECT COALESCE(
+			(SELECT LOWER(role) FROM company_member_roles WHERE company_id = ? AND member_id = ? LIMIT 1),
+			(SELECT role FROM web_identities WHERE company_id = ? AND member_id = ? LIMIT 1)
+		)`, companyID, memberID, companyID, memberID).Scan(&rVal); err == nil && rVal.Valid {
+			v := rVal.String
+			role = &v
+		}
+	}
+	writeWebJSON(w, http.StatusOK, MemberResponse{Member: s.enrichWebMember(r.Context(), *updated, role)})
+}
+
+func (s *messagingServer) listMembersSQL(ctx context.Context, companyID string, filter store.ListMembersFilter) ([]model.Member, map[string]*string, error) {
+	where := []string{`(
+		r.member_id IS NOT NULL
+		OR wi.member_id IS NOT NULL
+		OR (m.kind = 'bot' AND (
+			EXISTS (SELECT 1 FROM company_member_roles ro WHERE ro.member_id = m.owner_member_id AND ro.company_id = ?)
+			OR EXISTS (SELECT 1 FROM web_identities wio WHERE wio.member_id = m.owner_member_id AND wio.company_id = ?)
+		))
+	)`}
+	args := []any{companyID, companyID, companyID, companyID}
+	if filter.Kind != nil {
+		where = append(where, "m.kind = ?")
+		args = append(args, string(*filter.Kind))
+	}
+	if filter.Status != nil {
+		where = append(where, "m.status = ?")
+		args = append(args, string(*filter.Status))
+	}
+	q := `SELECT m.id, m.kind, m.handle, m.display_name, m.avatar_url, m.status,
+		m.owner_member_id, m.host_device_id, m.host_label, m.metadata,
+		m.created_at, m.updated_at, m.offboarded_at,
+		COALESCE(LOWER(r.role), wi.role) AS role
+		FROM members m
+		LEFT JOIN company_member_roles r ON r.member_id = m.id AND r.company_id = ?
+		LEFT JOIN web_identities wi ON wi.member_id = m.id AND wi.company_id = ?
+		WHERE ` + strings.Join(where, " AND ") + ` ORDER BY m.created_at ASC, m.id ASC`
+	rows, err := s.deps.DB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	members := []model.Member{}
+	roles := map[string]*string{}
+	for rows.Next() {
+		var m model.Member
+		var avatar, owner, host, label, role sql.NullString
+		var metadata []byte
+		var createdAt, updatedAt time.Time
+		var offboardedAt sql.NullTime
+		if err := rows.Scan(&m.ID, &m.Kind, &m.Handle, &m.DisplayName, &avatar, &m.Status,
+			&owner, &host, &label, &metadata, &createdAt, &updatedAt, &offboardedAt, &role); err != nil {
+			return nil, nil, err
+		}
+		if avatar.Valid {
+			v := avatar.String
+			m.AvatarURL = &v
+		}
+		if owner.Valid {
+			v := owner.String
+			m.OwnerMemberID = &v
+		}
+		if host.Valid {
+			v := host.String
+			m.HostDeviceID = &v
+		}
+		if label.Valid {
+			v := label.String
+			m.HostLabel = &v
+		}
+		if trimmed := bytes.TrimSpace(metadata); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			m.Metadata = append(json.RawMessage(nil), trimmed...)
+		}
+		m.CreatedAt = model.NewTimestamp(createdAt)
+		m.UpdatedAt = model.NewTimestamp(updatedAt)
+		if offboardedAt.Valid {
+			m.OffboardedAt = model.TimestampPtr(&offboardedAt.Time)
+		}
+		if role.Valid {
+			v := role.String
+			roles[m.ID] = &v
+		}
+		members = append(members, m)
+	}
+	return members, roles, rows.Err()
 }
 
 func (s *messagingServer) listConversations(w http.ResponseWriter, r *http.Request) {
@@ -661,17 +925,22 @@ func (s *messagingServer) webMembersAndCursors(ctx context.Context, result *stor
 	for _, member := range all {
 		byID[member.ID] = member
 	}
-	members := make([]Member, 0, len(result.Members))
+	rawMembers := make([]model.Member, 0, len(result.Members))
 	for _, membership := range result.Members {
 		if member, ok := byID[membership.MemberID]; ok {
-			members = append(members, webMember(member))
+			rawMembers = append(rawMembers, member)
 		}
 	}
+	members := s.enrichWebMembers(ctx, rawMembers, nil)
 	cursors := make([]ReadCursor, 0, len(result.ReadCursors))
 	for _, cursor := range result.ReadCursors {
 		cursors = append(cursors, webReadCursor(cursor))
 	}
 	return members, cursors
+}
+
+func (s *messagingServer) publishValue(ctx context.Context, event model.Event) {
+	s.publish(ctx, &event)
 }
 
 func (s *messagingServer) publish(ctx context.Context, event *model.Event) {
@@ -680,11 +949,22 @@ func (s *messagingServer) publish(ctx context.Context, event *model.Event) {
 	}
 }
 
-func (s *messagingServer) emitReaction(ctx context.Context, reaction reactions.Event) error {
+// NewReactionService builds a MySQL-backed reactions.Service that records
+// reaction.updated rows in the events table and forwards them to publish.
+func NewReactionService(db *sql.DB, publish func(context.Context, model.Event)) *reactions.Service {
+	if db == nil {
+		return nil
+	}
+	return reactions.NewService(reactions.NewMySQLRepository(db), func(ctx context.Context, reaction reactions.Event) error {
+		return emitReactionEvent(ctx, db, publish, reaction)
+	})
+}
+
+func emitReactionEvent(ctx context.Context, db *sql.DB, publish func(context.Context, model.Event), reaction reactions.Event) error {
 	raw, _ := json.Marshal(reaction)
 	event := model.Event{EventID: id.NewEventID(), Type: model.EventType(reaction.Type), ConversationID: &reaction.ConversationID, ActorMemberID: &reaction.MemberID, OccurredAt: model.NewTimestamp(reaction.CreatedAt), Payload: raw}
-	if s.deps.DB != nil {
-		result, err := s.deps.DB.ExecContext(ctx, `INSERT INTO events (event_id, type, conversation_id, actor_member_id, affected_member_id, payload, occurred_at)
+	if db != nil {
+		result, err := db.ExecContext(ctx, `INSERT INTO events (event_id, type, conversation_id, actor_member_id, affected_member_id, payload, occurred_at)
 			VALUES (?, 'reaction.updated', ?, ?, NULL, ?, ?)`, event.EventID, reaction.ConversationID, reaction.MemberID, string(raw), reaction.CreatedAt)
 		if err != nil {
 			return err
@@ -695,7 +975,9 @@ func (s *messagingServer) emitReaction(ctx context.Context, reaction reactions.E
 		}
 		event.Seq = uint64(seq)
 	}
-	s.publish(ctx, &event)
+	if publish != nil {
+		publish(ctx, event)
+	}
 	return nil
 }
 
@@ -739,7 +1021,80 @@ func webConversation(conversation model.Conversation) ConversationSummary {
 }
 
 func webMember(member model.Member) Member {
-	return Member{ID: member.ID, Kind: string(member.Kind), Handle: member.Handle, DisplayName: member.DisplayName, AvatarURL: member.AvatarURL, Status: string(member.Status), HostDeviceID: member.HostDeviceID, HostLabel: member.HostLabel, LastActiveAt: nil}
+	var meta json.RawMessage
+	if trimmed := bytes.TrimSpace(member.Metadata); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		meta = append(json.RawMessage(nil), trimmed...)
+	}
+	return Member{
+		ID:           member.ID,
+		Kind:         string(member.Kind),
+		Handle:       member.Handle,
+		DisplayName:  member.DisplayName,
+		AvatarURL:    member.AvatarURL,
+		Status:       string(member.Status),
+		HostDeviceID: member.HostDeviceID,
+		HostLabel:    member.HostLabel,
+		Metadata:     meta,
+	}
+}
+
+func (s *messagingServer) enrichWebMember(ctx context.Context, member model.Member, role *string) Member {
+	var roles map[string]*string
+	if role != nil {
+		roles = map[string]*string{member.ID: role}
+	}
+	return s.enrichWebMembers(ctx, []model.Member{member}, roles)[0]
+}
+
+func (s *messagingServer) enrichWebMembers(ctx context.Context, members []model.Member, roles map[string]*string) []Member {
+	out := make([]Member, 0, len(members))
+	if len(members) == 0 {
+		return out
+	}
+	deviceByID := map[string]model.TrustedDevice{}
+	activeDevicesByMember := map[string][]model.TrustedDevice{}
+	if s.deps.Store != nil {
+		if devices, err := s.deps.Store.ListDevices(ctx, ""); err == nil {
+			for _, d := range devices {
+				deviceByID[d.ID] = d
+				if d.Status == model.DeviceStatusActive {
+					activeDevicesByMember[d.MemberID] = append(activeDevicesByMember[d.MemberID], d)
+				}
+			}
+		}
+	}
+	isConnected := s.deps.IsDeviceConnected
+	for _, member := range members {
+		item := webMember(member)
+		if roles != nil {
+			item.Role = roles[member.ID]
+		}
+		item.Presence = "offline"
+		if member.Kind == model.MemberKindBot {
+			if member.HostDeviceID != nil && *member.HostDeviceID != "" {
+				if isConnected != nil && isConnected(*member.HostDeviceID) {
+					item.Presence = "online"
+				}
+				if dev, ok := deviceByID[*member.HostDeviceID]; ok && dev.LastSeenAt != nil {
+					item.LastActiveAt = webTimePtr(dev.LastSeenAt)
+				}
+			}
+		} else {
+			var maxLastSeen *model.Timestamp
+			for _, dev := range activeDevicesByMember[member.ID] {
+				if isConnected != nil && isConnected(dev.ID) {
+					item.Presence = "online"
+				}
+				if dev.LastSeenAt != nil && (maxLastSeen == nil || dev.LastSeenAt.Time.After(maxLastSeen.Time)) {
+					ts := *dev.LastSeenAt
+					maxLastSeen = &ts
+				}
+			}
+			item.LastActiveAt = webTimePtr(maxLastSeen)
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 func webReadCursor(cursor model.ReadCursor) ReadCursor {
@@ -784,7 +1139,11 @@ func webMessageLimit(r *http.Request) (int, bool) {
 }
 
 func decodeWebJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	return decodeWebJSONLimit(w, r, dst, 1<<20)
+}
+
+func decodeWebJSONLimit(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dst); err != nil {
 		writeWebError(w, http.StatusBadRequest, ErrorValidation, "Invalid JSON request body.")

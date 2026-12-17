@@ -12,15 +12,16 @@ import (
 )
 
 type MemoryBackend struct {
-	mu           sync.Mutex
-	Members      map[string][]AdminMember
-	Devices      map[string][]Device
-	Invites      map[string][]Invite
-	InviteHashes map[string]string
-	Channels     map[string][]ConversationSummary
-	Bots         map[string][]Bot
-	Audit        map[string][]AuditEvent
-	Settings     map[string]Settings
+	mu                sync.Mutex
+	Members           map[string][]AdminMember
+	Devices           map[string][]Device
+	Invites           map[string][]Invite
+	InviteHashes      map[string]string
+	Channels          map[string][]ConversationSummary
+	Bots              map[string][]Bot
+	Audit             map[string][]AuditEvent
+	Settings          map[string]Settings
+	IsDeviceConnected func(string) bool
 }
 
 func NewMemoryBackend() *MemoryBackend {
@@ -403,7 +404,18 @@ func (m *MemoryBackend) channelMembersLocked(companyID string, memberIDs []strin
 func (m *MemoryBackend) ListBots(_ context.Context, companyID string) ([]Bot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]Bot{}, m.Bots[companyID]...), nil
+	bots := append([]Bot{}, m.Bots[companyID]...)
+	if m.IsDeviceConnected != nil {
+		for i := range bots {
+			presence := "offline"
+			if bots[i].HostDeviceID != "" && m.IsDeviceConnected(bots[i].HostDeviceID) {
+				presence = "online"
+			}
+			bots[i].Presence = presence
+			bots[i].Member.Presence = presence
+		}
+	}
+	return bots, nil
 }
 
 func (m *MemoryBackend) SetBotExternalChannels(_ context.Context, companyID, botID, actorID string, allowed bool) (Bot, error) {

@@ -1,9 +1,11 @@
 package webapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 
@@ -68,6 +70,7 @@ func RegisterAskRoutes(mux *http.ServeMux, deps AskRouteDeps) {
 	mux.Handle("POST /v1/asks", device(handlePublishAsk(deps)))
 	mux.Handle("GET /v1/asks/pending", device(handlePendingAsks(deps)))
 	mux.Handle("POST /v1/asks/{id}/ack", device(handleAckAsk(deps)))
+	mux.Handle("POST /v1/asks/{id}/cancel", device(handleCancelAsk(deps)))
 	mux.Handle("POST /v1/web/asks/{id}/answer", web(handleAnswerAsk(deps)))
 }
 
@@ -178,6 +181,50 @@ func handleAckAsk(deps AskRouteDeps) http.HandlerFunc {
 			AnswerText: req.AnswerText, AnsweredBy: req.AnsweredBy, AnsweredAt: answeredAt})
 		if err != nil {
 			writeServiceAskError(w, err, &ask)
+			return
+		}
+		writeAskJSON(w, http.StatusOK, AskResponse{Ask: wireAsk(ask)})
+	}
+}
+
+func handleCancelAsk(deps AskRouteDeps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		principal, ok := auth.PrincipalFromContext(r.Context())
+		if !ok {
+			writeAskError(w, http.StatusUnauthorized, ErrorForbidden, "Signed device identity is required.", nil)
+			return
+		}
+		if r.Body != nil {
+			raw, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+			if err != nil {
+				writeAskError(w, http.StatusBadRequest, ErrorValidation, "Invalid JSON request body.", nil)
+				return
+			}
+			if len(raw) > 1<<20 {
+				writeAskError(w, http.StatusBadRequest, ErrorValidation, "Request body too large.", nil)
+				return
+			}
+			if len(bytes.TrimSpace(raw)) > 0 {
+				var req struct{}
+				dec := json.NewDecoder(bytes.NewReader(raw))
+				dec.DisallowUnknownFields()
+				if err := dec.Decode(&req); err != nil {
+					writeAskError(w, http.StatusBadRequest, ErrorValidation, "Request body must be empty or an empty JSON object.", nil)
+					return
+				}
+				if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+					writeAskError(w, http.StatusBadRequest, ErrorValidation, "Request body must contain one JSON object.", nil)
+					return
+				}
+			}
+		}
+		ask, err := deps.Service.Cancel(r.Context(), deps.companyID(r), principal.Device.ID, r.PathValue("id"))
+		if err != nil {
+			var askPtr *asks.Ask
+			if ask.ID != "" {
+				askPtr = &ask
+			}
+			writeServiceAskError(w, err, askPtr)
 			return
 		}
 		writeAskJSON(w, http.StatusOK, AskResponse{Ask: wireAsk(ask)})

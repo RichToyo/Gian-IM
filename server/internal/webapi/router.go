@@ -7,20 +7,24 @@ import (
 	"net/http"
 
 	"github.com/RichToyo/Gian-IM/server/internal/model"
+	"github.com/RichToyo/Gian-IM/server/internal/reactions"
 	"github.com/RichToyo/Gian-IM/server/internal/store"
 	"github.com/RichToyo/Gian-IM/server/internal/webauth"
 )
 
 type Deps struct {
-	WebAuth             *webauth.Handler
-	Store               store.Store
-	DB                  *sql.DB
-	WebAuthMiddleware   func(http.Handler) http.Handler
-	MemberIDFromContext func(context.Context) (string, bool)
-	PublishEvent        func(context.Context, model.Event)
-	AttachmentRoot      string
-	MaxAttachmentBytes  func(context.Context) int64
-	WebSenderDeviceID   func(context.Context, string) (string, error)
+	WebAuth              *webauth.Handler
+	Store                store.Store
+	DB                   *sql.DB
+	WebAuthMiddleware    func(http.Handler) http.Handler
+	MemberIDFromContext  func(context.Context) (string, bool)
+	CompanyIDFromContext func(context.Context) (string, bool)
+	PublishEvent         func(context.Context, model.Event)
+	IsDeviceConnected    func(string) bool
+	Reactions            *reactions.Service
+	AttachmentRoot       string
+	MaxAttachmentBytes   func(context.Context) int64
+	WebSenderDeviceID    func(context.Context, string) (string, error)
 }
 
 func Register(mux *http.ServeMux, deps Deps) {

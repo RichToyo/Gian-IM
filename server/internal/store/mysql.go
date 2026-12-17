@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -638,22 +639,23 @@ func (s *MySQLStore) UpdateMemberProfile(ctx context.Context, in UpdateMemberPro
 	if member.Kind != model.MemberKindHuman || member.Status != model.MemberStatusActive {
 		return nil, nil, model.NewError(model.CodeNotFound, "Member not found.")
 	}
-	metadata := map[string]any{}
-	if len(member.Metadata) > 0 {
-		_ = json.Unmarshal(member.Metadata, &metadata)
+	if len(in.Metadata) > 0 || len(in.Look) > 0 {
+		merged, err := mergeMetadataObject(member.Metadata, in.Metadata, in.Look)
+		if err != nil {
+			return nil, nil, err
+		}
+		member.Metadata = merged
 	}
-	var look any
-	if err := json.Unmarshal(in.Look, &look); err != nil {
-		return nil, nil, model.NewError(model.CodeInvalidArgument, "look_json must be a JSON object.")
-	}
-	metadata["look"] = look
-	member.Metadata, _ = json.Marshal(metadata)
 	member.DisplayName = in.DisplayName
 	member.AvatarURL = in.AvatarURL
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	member.UpdatedAt = model.NewTimestamp(now)
+	var metaParam any
+	if trimmed := bytes.TrimSpace(member.Metadata); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		metaParam = string(trimmed)
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE members SET display_name = ?, avatar_url = ?, metadata = ?, updated_at = ? WHERE id = ?`,
-		member.DisplayName, member.AvatarURL, string(member.Metadata), now, member.ID); err != nil {
+		member.DisplayName, member.AvatarURL, metaParam, now, member.ID); err != nil {
 		return nil, nil, wrapDBErr(err)
 	}
 	ev, err := insertEventTx(ctx, tx, model.EventMemberUpdated, nil, &member.ID, nil, model.MemberUpdatedPayload{
@@ -725,6 +727,74 @@ VALUES (?, 'bot', ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)`,
 		return nil, nil, wrapDBErr(err)
 	}
 	return &bot, ev, nil
+}
+
+func (s *MySQLStore) UpdateBot(ctx context.Context, in UpdateBotInput) (*model.Member, *model.Event, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, wrapDBErr(err)
+	}
+	defer rollbackQuietly(tx)
+
+	bot, err := scanMemberRow(tx.QueryRowContext(ctx, selectMemberSQL+" WHERE id = ? FOR UPDATE", in.BotID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, model.NewError(model.CodeBotNotFound, "Bot not found.")
+	}
+	if err != nil {
+		return nil, nil, wrapDBErr(err)
+	}
+	if bot.Kind != model.MemberKindBot {
+		return nil, nil, model.NewError(model.CodeBotNotFound, "Referenced member is not a bot.")
+	}
+	if bot.HostDeviceID == nil || *bot.HostDeviceID != in.HostDeviceID {
+		return nil, nil, model.NewError(model.CodeBotHostMismatch, "Bot is hosted on a different trusted device.")
+	}
+	if bot.Status != model.MemberStatusActive {
+		return nil, nil, model.NewError(model.CodeBotOffboarded, "Bot has been offboarded.")
+	}
+
+	if in.HasDisplayName {
+		bot.DisplayName = in.DisplayName
+	}
+	if in.HasAvatarURL {
+		bot.AvatarURL = in.AvatarURL
+	}
+	if in.HasHostLabel {
+		label := in.HostLabel
+		bot.HostLabel = &label
+	}
+	if in.HasMetadata {
+		merged, err := mergeMetadataObject(bot.Metadata, in.Metadata, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		bot.Metadata = merged
+	}
+
+	var metaParam any
+	if trimmed := bytes.TrimSpace(bot.Metadata); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		metaParam = string(trimmed)
+	}
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	bot.UpdatedAt = model.NewTimestamp(now)
+	if _, err := tx.ExecContext(ctx, `UPDATE members SET display_name = ?, avatar_url = ?, host_label = ?, metadata = ?, updated_at = ? WHERE id = ?`,
+		bot.DisplayName, bot.AvatarURL, bot.HostLabel, metaParam, now, bot.ID); err != nil {
+		return nil, nil, wrapDBErr(err)
+	}
+
+	ev, err := insertEventTx(ctx, tx, model.EventMemberUpdated, nil, bot.OwnerMemberID, nil, model.MemberUpdatedPayload{
+		Member: *bot,
+		Reason: model.MemberReasonProfileUpdated,
+	}, now)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, wrapDBErr(err)
+	}
+	return bot, ev, nil
 }
 
 func (s *MySQLStore) OffboardBot(ctx context.Context, botID, hostDeviceID string) (*model.Member, *model.Event, error) {
@@ -2305,6 +2375,47 @@ func normalizeJSON(b []byte) json.RawMessage {
 		return nil
 	}
 	return json.RawMessage(trimmed)
+}
+
+// mergeMetadataObject merges an optional JSON object patch (RFC 7396 semantics
+// at the top level: null values remove keys) and an optional look object into
+// existing metadata, preserving all untouched keys.
+func mergeMetadataObject(existing, patch, look json.RawMessage) (json.RawMessage, error) {
+	merged := map[string]any{}
+	if trimmed := bytes.TrimSpace(existing); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		_ = json.Unmarshal(trimmed, &merged)
+		if merged == nil {
+			merged = map[string]any{}
+		}
+	}
+	if len(patch) > 0 {
+		trimmed := bytes.TrimSpace(patch)
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+			return nil, model.NewError(model.CodeInvalidArgument, "metadata must be a JSON object.")
+		}
+		for k, rawVal := range obj {
+			val := bytes.TrimSpace(rawVal)
+			if len(val) == 0 || bytes.Equal(val, []byte("null")) {
+				delete(merged, k)
+				continue
+			}
+			merged[k] = append(json.RawMessage(nil), val...)
+		}
+	}
+	if len(look) > 0 {
+		trimmed := bytes.TrimSpace(look)
+		var obj map[string]any
+		if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+			return nil, model.NewError(model.CodeInvalidArgument, "look_json must be a JSON object.")
+		}
+		merged["look"] = append(json.RawMessage(nil), trimmed...)
+	}
+	encoded, err := json.Marshal(merged)
+	if err != nil {
+		return nil, model.WrapError(model.CodeInvalidArgument, "Failed to encode metadata.", err)
+	}
+	return json.RawMessage(encoded), nil
 }
 
 func equalStrPtr(a, b *string) bool {

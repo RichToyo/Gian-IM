@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/RichToyo/Gian-IM/server/internal/auth"
 	"github.com/RichToyo/Gian-IM/server/internal/id"
 	"github.com/RichToyo/Gian-IM/server/internal/model"
+	"github.com/RichToyo/Gian-IM/server/internal/reactions"
 	"github.com/RichToyo/Gian-IM/server/internal/store"
 	"github.com/RichToyo/Gian-IM/server/internal/ws"
 )
@@ -32,6 +34,7 @@ type Options struct {
 	EnrollRateLimitWindow time.Duration
 	TrustProxyHeaders     bool
 	EnrollAdminInvite     AdminInviteEnroller
+	Reactions             *reactions.Service
 }
 
 type Server struct {
@@ -42,6 +45,7 @@ type Server struct {
 	idempLocks        *idempotencyLocks
 	trustProxy        bool
 	enrollAdminInvite AdminInviteEnroller
+	reactions         *reactions.Service
 }
 
 func NewServer(s store.Store, verifier *auth.Verifier, hub *ws.Hub, opts Options) *Server {
@@ -61,11 +65,16 @@ func NewServer(s store.Store, verifier *auth.Verifier, hub *ws.Hub, opts Options
 		idempLocks:        newIdempotencyLocks(),
 		trustProxy:        opts.TrustProxyHeaders,
 		enrollAdminInvite: opts.EnrollAdminInvite,
+		reactions:         opts.Reactions,
 	}
 }
 
 func (s *Server) SetAdminInviteEnroller(fn AdminInviteEnroller) {
 	s.enrollAdminInvite = fn
+}
+
+func (s *Server) SetReactionService(svc *reactions.Service) {
+	s.reactions = svc
 }
 
 // RegisterRoutes mounts all 18 Gian-IM v0.1 protocol endpoints (17 REST + /v1/ws).
@@ -89,6 +98,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 
 	// 5-6. Hosted Bot Lifecycle
 	mux.Handle("POST /v1/bots", authedIdemp(s.handleOnboardBot))
+	mux.Handle("PATCH /v1/bots/{botId}", authed(s.handleUpdateBot))
 	mux.Handle("DELETE /v1/bots/{botId}", authed(s.handleOffboardBot))
 
 	// 7-13. Conversations & Membership
@@ -106,6 +116,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/conversations/{id}/messages", authed(s.handleListMessages))
 	mux.Handle("POST /v1/conversations/{id}/messages", authed(s.handleSendMessage))
 	mux.Handle("POST /v1/conversations/{id}/messages/import", authed(s.handleImportMessages))
+	mux.Handle("PUT /v1/conversations/{id}/messages/{messageId}/reactions", authed(s.handleToggleReaction))
 	mux.Handle("POST /v1/conversations/{id}/read", authed(s.handleMarkRead))
 
 	// 17. Event Catch-Up
@@ -379,6 +390,87 @@ func (s *Server) handleOnboardBot(w http.ResponseWriter, r *http.Request) {
 		s.hub.Publish(r.Context(), *ev)
 	}
 	WriteJSON(w, http.StatusCreated, map[string]any{"bot": bot})
+}
+
+// --- 6.5b PATCH /v1/bots/:botId ---
+
+type updateBotRequest struct {
+	DisplayName optionalNullableString `json:"display_name"`
+	AvatarURL   optionalNullableString `json:"avatar_url"`
+	HostLabel   optionalNullableString `json:"host_label"`
+	Metadata    json.RawMessage        `json:"metadata"`
+}
+
+func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req updateBotRequest
+	if err := decodeStrictJSON(r.Body, &req); err != nil {
+		WriteError(w, err)
+		return
+	}
+	hasMetadata := len(bytes.TrimSpace(req.Metadata)) > 0
+	if !req.DisplayName.Set && !req.AvatarURL.Set && !req.HostLabel.Set && !hasMetadata {
+		WriteError(w, model.NewError(model.CodeInvalidArgument, "At least one of display_name, avatar_url, host_label, or metadata must be provided."))
+		return
+	}
+
+	in := store.UpdateBotInput{
+		BotID:        r.PathValue("botId"),
+		HostDeviceID: p.Device.ID,
+	}
+	if req.DisplayName.Set {
+		if req.DisplayName.Value == nil {
+			WriteError(w, model.NewError(model.CodeInvalidArgument, "display_name cannot be null."))
+			return
+		}
+		if err := model.ValidateDisplayName(*req.DisplayName.Value); err != nil {
+			WriteError(w, err)
+			return
+		}
+		in.HasDisplayName = true
+		in.DisplayName = strings.TrimSpace(*req.DisplayName.Value)
+	}
+	if req.AvatarURL.Set {
+		if req.AvatarURL.Value != nil && len(*req.AvatarURL.Value) > 512 {
+			WriteError(w, model.NewError(model.CodeInvalidArgument, "avatar_url must be at most 512 characters."))
+			return
+		}
+		in.HasAvatarURL = true
+		in.AvatarURL = req.AvatarURL.Value
+	}
+	if req.HostLabel.Set {
+		if req.HostLabel.Value == nil {
+			WriteError(w, model.NewError(model.CodeInvalidArgument, "host_label cannot be null."))
+			return
+		}
+		trimmed := strings.TrimSpace(*req.HostLabel.Value)
+		if trimmed == "" || len(trimmed) > 128 {
+			WriteError(w, model.NewError(model.CodeInvalidArgument, "host_label must be between 1 and 128 characters."))
+			return
+		}
+		in.HasHostLabel = true
+		in.HostLabel = trimmed
+	}
+	if hasMetadata {
+		trimmed := bytes.TrimSpace(req.Metadata)
+		var obj map[string]any
+		if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+			WriteError(w, model.NewError(model.CodeInvalidArgument, "metadata must be a JSON object."))
+			return
+		}
+		in.HasMetadata = true
+		in.Metadata = trimmed
+	}
+
+	bot, ev, err := s.store.UpdateBot(r.Context(), in)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	if ev != nil && s.hub != nil {
+		s.hub.Publish(r.Context(), *ev)
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"bot": bot})
 }
 
 // --- 6.6 DELETE /v1/bots/:botId ---
@@ -934,6 +1026,63 @@ func (s *Server) handleImportMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	WriteJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+// --- 6.15b PUT /v1/conversations/:id/messages/:messageId/reactions ---
+
+type toggleReactionRequest struct {
+	Emoji   string  `json:"emoji"`
+	On      bool    `json:"on"`
+	AsBotID *string `json:"as_bot_id"`
+}
+
+type reactionWire struct {
+	Emoji     string   `json:"emoji"`
+	Count     int      `json:"count"`
+	Mine      bool     `json:"mine"`
+	MemberIDs []string `json:"member_ids"`
+}
+
+func (s *Server) handleToggleReaction(w http.ResponseWriter, r *http.Request) {
+	if s.reactions == nil {
+		WriteError(w, model.NewError(model.CodeServiceUnavailable, "Reactions are not configured."))
+		return
+	}
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req toggleReactionRequest
+	if err := decodeStrictJSON(r.Body, &req); err != nil {
+		WriteError(w, err)
+		return
+	}
+	actingID, err := s.resolveActingMemberID(r, p, req.AsBotID)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	items, err := s.reactions.Toggle(r.Context(), r.PathValue("id"), r.PathValue("messageId"), actingID, req.Emoji, req.On)
+	if err != nil {
+		switch {
+		case errors.Is(err, reactions.ErrNotFound), errors.Is(err, sql.ErrNoRows):
+			WriteError(w, model.NewError(model.CodeNotFound, "Message not found."))
+		case errors.Is(err, reactions.ErrForbidden):
+			WriteError(w, model.NewError(model.CodeNotConversationMember, "Caller is not an active member of this conversation."))
+		case errors.Is(err, reactions.ErrInvalid):
+			WriteError(w, model.NewError(model.CodeInvalidArgument, err.Error()))
+		default:
+			WriteError(w, model.WrapError(model.CodeInternalError, "Could not update reaction.", err))
+		}
+		return
+	}
+	out := make([]reactionWire, 0, len(items))
+	for _, item := range items {
+		out = append(out, reactionWire{
+			Emoji:     item.Emoji,
+			Count:     item.Count,
+			Mine:      item.Mine,
+			MemberIDs: append([]string{}, item.MemberIDs...),
+		})
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"reactions": out})
 }
 
 // --- 6.16 POST /v1/conversations/:id/read ---

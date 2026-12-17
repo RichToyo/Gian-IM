@@ -41,10 +41,17 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 		return fmt.Errorf("initialize web auth: %w", err)
 	}
 	webHandler := webauth.NewHandler(webService)
+	var (
+		publishEvent      func(context.Context, model.Event)
+		isDeviceConnected func(string) bool
+	)
 	if hub != nil {
 		webHandler.SetWakeSubscriber(hub.SubscribeWake)
+		publishEvent = hub.Publish
+		isDeviceConnected = hub.IsDeviceConnected
 	}
 	adminBackend := webadmin.NewSQLBackend(conn)
+	adminBackend.IsDeviceConnected = isDeviceConnected
 	webStore.SetAdminInviteConsumer(func(ctx context.Context, codeHash string, now time.Time) (string, string, error) {
 		var companyID string
 		err := conn.QueryRowContext(ctx, "SELECT company_id FROM admin_invites WHERE code_hash=? AND purpose=?", codeHash, webadmin.PurposeWebRegister).Scan(&companyID)
@@ -103,6 +110,11 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 		},
 	})
 
+	reactionService := webapi.NewReactionService(conn, publishEvent)
+	if apiSrv != nil {
+		apiSrv.SetReactionService(reactionService)
+	}
+
 	webapi.Register(mux, webapi.Deps{
 		WebAuth:           webHandler,
 		Store:             st,
@@ -115,8 +127,17 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 			}
 			return authContext.Identity.MemberID, true
 		},
-		PublishEvent:   hub.Publish,
-		AttachmentRoot: cfg.AttachmentRoot,
+		CompanyIDFromContext: func(ctx context.Context) (string, bool) {
+			authContext, ok := webauth.FromContext(ctx)
+			if !ok {
+				return "", false
+			}
+			return authContext.Identity.Company.ID, true
+		},
+		PublishEvent:      publishEvent,
+		IsDeviceConnected: isDeviceConnected,
+		Reactions:         reactionService,
+		AttachmentRoot:    cfg.AttachmentRoot,
 		MaxAttachmentBytes: func(ctx context.Context) int64 {
 			authContext, ok := webauth.FromContext(ctx)
 			if !ok {
@@ -152,16 +173,18 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 			target := event.Ask.TargetMemberID
 			affected = &target
 		}
-		hub.Publish(ctx, model.Event{
-			Seq:              event.Seq,
-			EventID:          event.EventID,
-			Type:             model.EventType(event.Type),
-			ConversationID:   convPtr,
-			ActorMemberID:    event.ActorMemberID,
-			AffectedMemberID: affected,
-			OccurredAt:       model.NewTimestamp(event.CreatedAt),
-			Payload:          payload,
-		})
+		if publishEvent != nil {
+			publishEvent(ctx, model.Event{
+				Seq:              event.Seq,
+				EventID:          event.EventID,
+				Type:             model.EventType(event.Type),
+				ConversationID:   convPtr,
+				ActorMemberID:    event.ActorMemberID,
+				AffectedMemberID: affected,
+				OccurredAt:       model.NewTimestamp(event.CreatedAt),
+				Payload:          payload,
+			})
+		}
 	})
 	webapi.RegisterAskRoutes(mux, webapi.AskRouteDeps{
 		Service: askService,

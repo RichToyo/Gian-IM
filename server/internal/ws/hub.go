@@ -195,6 +195,17 @@ func (h *Hub) WakeSubscriberCount() int {
 	return total
 }
 
+// IsDeviceConnected reports whether deviceID currently has at least one active
+// WebSocket connection or wake subscription registered on the hub.
+func (h *Hub) IsDeviceConnected(deviceID string) bool {
+	if h == nil || deviceID == "" {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.clients[deviceID]) > 0 || len(h.wakers[deviceID]) > 0
+}
+
 func (h *Hub) register(c *client) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

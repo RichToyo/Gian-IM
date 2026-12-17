@@ -51,17 +51,18 @@ type Company struct {
 }
 
 type Member struct {
-	ID           string  `json:"id"`
-	Kind         string  `json:"kind"`
-	Handle       string  `json:"handle"`
-	DisplayName  string  `json:"display_name"`
-	AvatarURL    *string `json:"avatar_url"`
-	Role         *string `json:"role,omitempty"`
-	Status       string  `json:"status"`
-	Presence     string  `json:"presence,omitempty"`
-	HostDeviceID *string `json:"host_device_id,omitempty"`
-	HostLabel    *string `json:"host_label,omitempty"`
-	LastActiveAt *string `json:"last_active_at,omitempty"`
+	ID           string          `json:"id"`
+	Kind         string          `json:"kind"`
+	Handle       string          `json:"handle"`
+	DisplayName  string          `json:"display_name"`
+	AvatarURL    *string         `json:"avatar_url"`
+	Role         *string         `json:"role,omitempty"`
+	Status       string          `json:"status"`
+	Presence     string          `json:"presence,omitempty"`
+	HostDeviceID *string         `json:"host_device_id,omitempty"`
+	HostLabel    *string         `json:"host_label,omitempty"`
+	LastActiveAt *string         `json:"last_active_at,omitempty"`
+	Metadata     json.RawMessage `json:"metadata,omitempty"`
 }
 
 type AuthConfigResponse struct {
@@ -404,8 +405,10 @@ type EventsResponse struct {
 }
 
 type UpdateProfileRequest struct {
-	DisplayName string  `json:"display_name"`
-	AvatarURL   *string `json:"avatar_url"`
+	DisplayName *string         `json:"display_name,omitempty"`
+	AvatarURL   *string         `json:"avatar_url,omitempty"`
+	Metadata    json.RawMessage `json:"metadata,omitempty"`
+	Look        json.RawMessage `json:"look,omitempty"`
 }
 
 type MemberResponse struct {

@@ -56,6 +56,7 @@ type UpdateMemberProfileInput struct {
 	DisplayName string
 	AvatarURL   *string
 	Look        json.RawMessage
+	Metadata    json.RawMessage
 }
 
 type OnboardBotInput struct {
@@ -66,6 +67,19 @@ type OnboardBotInput struct {
 	AvatarURL     *string
 	HostLabel     string
 	Metadata      json.RawMessage
+}
+
+type UpdateBotInput struct {
+	BotID          string
+	HostDeviceID   string
+	HasDisplayName bool
+	DisplayName    string
+	HasAvatarURL   bool
+	AvatarURL      *string
+	HasHostLabel   bool
+	HostLabel      string
+	HasMetadata    bool
+	Metadata       json.RawMessage
 }
 
 type CreateChannelInput struct {
@@ -188,6 +202,7 @@ type Store interface {
 	ListMembers(ctx context.Context, filter ListMembersFilter) ([]model.Member, error)
 	UpdateMemberProfile(ctx context.Context, in UpdateMemberProfileInput) (*model.Member, *model.Event, error)
 	OnboardBot(ctx context.Context, in OnboardBotInput) (*model.Member, *model.Event, error)
+	UpdateBot(ctx context.Context, in UpdateBotInput) (*model.Member, *model.Event, error)
 	OffboardBot(ctx context.Context, botID, hostDeviceID string) (*model.Member, *model.Event, error)
 
 	// Conversations & Membership

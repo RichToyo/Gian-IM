@@ -238,6 +238,19 @@ func (s *MemoryStore) Cancel(_ context.Context, companyID, hostDeviceID, askID s
 	ask.Status, ask.UpdatedAt = StatusCancelled, now
 	s.asks[key] = ask
 	s.seq++
-	ev := Event{Seq: s.seq, Type: "ask.updated", CompanyID: ask.CompanyID, ConversationID: ask.ConversationID, MessageID: ask.MessageID, Ask: cloneAsk(ask), CreatedAt: now}
+	affected := ask.TargetMemberID
+	payload, _ := json.Marshal(map[string]any{"ask": ask})
+	ev := Event{
+		Seq:              s.seq,
+		EventID:          id.NewEventID(),
+		Type:             "ask.updated",
+		CompanyID:        ask.CompanyID,
+		ConversationID:   ask.ConversationID,
+		MessageID:        ask.MessageID,
+		AffectedMemberID: &affected,
+		Payload:          payload,
+		Ask:              cloneAsk(ask),
+		CreatedAt:        now,
+	}
 	return cloneAsk(ask), &ev, nil
 }

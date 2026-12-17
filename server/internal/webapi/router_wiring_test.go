@@ -43,6 +43,7 @@ func TestRemoteWebAndLegacyRouterWiring(t *testing.T) {
 		{path: "/healthz", status: http.StatusOK},
 		{path: "/v1/web/auth/config", status: http.StatusOK},
 		{path: "/v1/web/session", status: http.StatusUnauthorized},
+		{path: "/v1/web/members", status: http.StatusUnauthorized},
 		{path: "/v1/web/admin/settings", status: http.StatusUnauthorized},
 	}
 	for _, test := range tests {
