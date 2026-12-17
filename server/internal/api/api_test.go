@@ -310,3 +310,77 @@ func TestIdempotencyKeyOutboxReplay(t *testing.T) {
 		t.Fatalf("expected exactly 1 HTTP 201 among concurrent retries, got %d (statuses=%v)", createdCount, statuses)
 	}
 }
+
+func TestEnrollAdminInviteFallback(t *testing.T) {
+	st := store.NewMemoryStore()
+	srv := NewServer(st, auth.NewVerifier(st), nil, Options{
+		EnrollRateLimitMax:    20,
+		EnrollRateLimitWindow: time.Minute,
+	})
+	var calls int
+	srv.SetAdminInviteEnroller(func(ctx context.Context, in AdminEnrollInput) (*store.EnrollResult, error) {
+		calls++
+		if in.EnrollmentCode == "GIAN-WEB1-ONLY-0001" {
+			return nil, model.NewError(model.CodeEnrollmentCodeInvalid, "Enrollment code is not valid for desktop enrollment.")
+		}
+		if in.EnrollmentCode == "GIAN-DESK-OKAY-0001" {
+			return &store.EnrollResult{
+				Member: model.Member{ID: "mem_admin_1", Kind: model.MemberKindHuman, Handle: "alice", DisplayName: "Alice", Status: model.MemberStatusActive},
+				Device: model.TrustedDevice{ID: "dev_admin_1", MemberID: "mem_admin_1", DeviceLabel: in.DeviceLabel, Platform: in.Platform, PublicKey: in.PublicKey, Status: model.DeviceStatusActive},
+			}, nil
+		}
+		return nil, model.NewError(model.CodeEnrollmentCodeInvalid, "Enrollment code is invalid.")
+	})
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+
+	postEnroll := func(code string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{
+			"enrollment_code": code,
+			"public_key":      pubB64,
+			"device_label":    "MacBook Pro",
+			"platform":        "macos",
+		})
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/enroll", bytes.NewReader(body)))
+		return rec
+	}
+
+	// 1. desktop_enrollment invite succeeds with 201
+	rec := postEnroll("GIAN-DESK-OKAY-0001")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("desktop admin invite: want 201, got %d %s", rec.Code, rec.Body.String())
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 admin invite call, got %d", calls)
+	}
+
+	// 2. web_register invite is strictly rejected with 401
+	recWeb := postEnroll("GIAN-WEB1-ONLY-0001")
+	if recWeb.Code != http.StatusUnauthorized {
+		t.Fatalf("web_register invite: want 401, got %d %s", recWeb.Code, recWeb.Body.String())
+	}
+
+	// 3. Already-consumed legacy enrollment code does NOT invoke admin invite fallback
+	adminSvc := admin.NewService(st, nil)
+	_, legacyPlain, err := adminSvc.CreateNewHumanEnrollmentCode(context.Background(), "bob", "Bob", time.Hour, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := postEnroll(legacyPlain); r.Code != http.StatusCreated {
+		t.Fatalf("legacy enroll first use: want 201, got %d %s", r.Code, r.Body.String())
+	}
+	callsBefore := calls
+	if r := postEnroll(legacyPlain); r.Code != http.StatusConflict {
+		t.Fatalf("legacy enroll replay: want 409, got %d %s", r.Code, r.Body.String())
+	}
+	if calls != callsBefore {
+		t.Fatalf("expected no fallback on consumed legacy code, calls %d -> %d", callsBefore, calls)
+	}
+}

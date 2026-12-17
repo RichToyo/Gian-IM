@@ -32,3 +32,22 @@ func TestMigration006IsStandaloneAndAppendOnly(t *testing.T) {
 		t.Fatal("migration includes a plaintext secret column")
 	}
 }
+
+func TestMigration010AlignsDesktopEnrollmentPurpose(t *testing.T) {
+	data, err := migrations.FS.ReadFile("010_admin_invite_purpose.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlText := string(data)
+	for _, required := range []string{
+		"ALTER TABLE admin_invites",
+		"'desktop_enroll'",
+		"'desktop_enrollment'",
+		"UPDATE admin_invites",
+		"ENUM('web_register', 'desktop_enrollment')",
+	} {
+		if !strings.Contains(sqlText, required) {
+			t.Errorf("migration 010 missing %q", required)
+		}
+	}
+}

@@ -359,6 +359,46 @@ func TestInvitePlaintextOncePurposeAndMaxUses(t *testing.T) {
 	}
 }
 
+func TestInviteDesktopEnrollmentNormalizationAndEmptyFields(t *testing.T) {
+	f := newFixture(t)
+	empty := "   "
+	// Canonical desktop_enrollment with empty optional strings -> normalized to nil
+	rec := f.request(t, "POST", "/v1/web/admin/invites", CreateInviteRequest{
+		Purpose:        "desktop_enrollment",
+		TargetName:     &empty,
+		TargetHandle:   &empty,
+		TargetMemberID: &empty,
+		TTLSeconds:     3600,
+	})
+	requireStatus(t, rec, http.StatusCreated)
+	created := decodeResponse[CreateInviteResponse](t, rec)
+	if created.Invite.Purpose != PurposeDesktopEnroll {
+		t.Fatalf("want purpose %q, got %q", PurposeDesktopEnroll, created.Invite.Purpose)
+	}
+	if created.Invite.TargetName != nil || created.Invite.TargetHandle != nil || created.Invite.TargetMemberID != nil {
+		t.Fatalf("expected empty optional fields to be nil, got %+v", created.Invite)
+	}
+
+	// Legacy desktop_enroll alias normalizes to canonical desktop_enrollment
+	recLegacy := f.request(t, "POST", "/v1/web/admin/invites", CreateInviteRequest{
+		Purpose:    "desktop_enroll",
+		TTLSeconds: 3600,
+	})
+	requireStatus(t, recLegacy, http.StatusCreated)
+	legacy := decodeResponse[CreateInviteResponse](t, recLegacy)
+	if legacy.Invite.Purpose != PurposeDesktopEnroll {
+		t.Fatalf("want legacy alias normalized to %q, got %q", PurposeDesktopEnroll, legacy.Invite.Purpose)
+	}
+
+	// status=unused maps cleanly to active invites
+	listed := f.request(t, "GET", "/v1/web/admin/invites?status=unused", nil)
+	requireStatus(t, listed, http.StatusOK)
+	resp := decodeResponse[InvitesResponse](t, listed)
+	if len(resp.Invites) != 2 {
+		t.Fatalf("want 2 unused/active invites, got %d", len(resp.Invites))
+	}
+}
+
 func TestChannelLifecycleAndMembership(t *testing.T) {
 	f := newFixture(t)
 	createdRecorder := f.request(t, "POST", "/v1/web/admin/channels", CreateConversationRequest{Name: "launch", MemberIDs: []string{"member-1"}, Discoverable: true})

@@ -10,7 +10,7 @@ import (
 
 const (
 	PurposeWebRegister   = "web_register"
-	PurposeDesktopEnroll = "desktop_enroll"
+	PurposeDesktopEnroll = "desktop_enrollment"
 	RoleOwner            = "Owner"
 	RoleMember           = "Member"
 )

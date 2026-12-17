@@ -389,10 +389,23 @@ func (s *Server) route(r *http.Request, identity Identity) (int, any, error) {
 	return 0, nil, fail(http.StatusNotFound, "NOT_FOUND", "The requested admin endpoint was not found.")
 }
 
-func (s *Server) createInvite(r *http.Request, identity Identity, req CreateInviteRequest) (int, any, error) {
-	if req.Purpose != PurposeWebRegister && req.Purpose != PurposeDesktopEnroll {
-		return 0, nil, fail(400, "VALIDATION_ERROR", "purpose must be web_register or desktop_enroll.")
+func normalizeInvitePurpose(purpose string) (string, bool) {
+	switch strings.TrimSpace(purpose) {
+	case PurposeWebRegister:
+		return PurposeWebRegister, true
+	case PurposeDesktopEnroll, "desktop_enroll":
+		return PurposeDesktopEnroll, true
+	default:
+		return "", false
 	}
+}
+
+func (s *Server) createInvite(r *http.Request, identity Identity, req CreateInviteRequest) (int, any, error) {
+	purpose, ok := normalizeInvitePurpose(req.Purpose)
+	if !ok {
+		return 0, nil, fail(400, "VALIDATION_ERROR", "purpose must be web_register or desktop_enrollment.")
+	}
+	req.Purpose = purpose
 	if req.TTLSeconds < 60 || req.TTLSeconds > 7*24*60*60 {
 		return 0, nil, fail(400, "VALIDATION_ERROR", "ttl_seconds must be between 60 and 604800.")
 	}
@@ -401,6 +414,24 @@ func (s *Server) createInvite(r *http.Request, identity Identity, req CreateInvi
 	}
 	if req.MaxUses < 1 || req.MaxUses > 1000 {
 		return 0, nil, fail(400, "VALIDATION_ERROR", "max_uses must be between 1 and 1000.")
+	}
+	if req.TargetName != nil {
+		name := strings.TrimSpace(*req.TargetName)
+		if name == "" {
+			req.TargetName = nil
+		} else if utf8.RuneCountInString(name) > 128 {
+			return 0, nil, fail(400, "VALIDATION_ERROR", "target_name must be at most 128 characters.")
+		} else {
+			req.TargetName = &name
+		}
+	}
+	if req.TargetMemberID != nil {
+		memberID := strings.TrimSpace(*req.TargetMemberID)
+		if memberID == "" {
+			req.TargetMemberID = nil
+		} else {
+			req.TargetMemberID = &memberID
+		}
 	}
 	if req.Purpose == PurposeDesktopEnroll && req.TargetMemberID != nil {
 		member, err := s.deps.Backend.GetMember(r.Context(), identity.CompanyID, *req.TargetMemberID)
@@ -413,10 +444,13 @@ func (s *Server) createInvite(r *http.Request, identity Identity, req CreateInvi
 	}
 	if req.TargetHandle != nil {
 		handle := strings.TrimSpace(strings.ToLower(*req.TargetHandle))
-		if handle == "" || len(handle) > 64 {
+		if handle == "" {
+			req.TargetHandle = nil
+		} else if len(handle) > 64 {
 			return 0, nil, fail(400, "VALIDATION_ERROR", "target_handle is invalid.")
+		} else {
+			req.TargetHandle = &handle
 		}
-		req.TargetHandle = &handle
 	}
 	code, err := s.deps.NewCode()
 	if err != nil {
@@ -446,12 +480,13 @@ func (s *Server) createInvite(r *http.Request, identity Identity, req CreateInvi
 }
 
 func (s *Server) ConsumeInvite(ctx context.Context, companyID, plaintext, purpose string) (Invite, error) {
-	if purpose != PurposeWebRegister && purpose != PurposeDesktopEnroll {
+	canonical, ok := normalizeInvitePurpose(purpose)
+	if !ok {
 		return Invite{}, fail(400, "INVITE_INVALID", "The invite purpose is invalid.")
 	}
 	normalized := strings.ToUpper(strings.TrimSpace(plaintext))
 	sum := sha256.Sum256([]byte(normalized))
-	return s.deps.Backend.ConsumeInvite(ctx, companyID, hex.EncodeToString(sum[:]), purpose, s.now().UTC())
+	return s.deps.Backend.ConsumeInvite(ctx, companyID, hex.EncodeToString(sum[:]), canonical, s.now().UTC())
 }
 
 func (s *Server) verifyTOTP(ctx context.Context, identity Identity, code string) error {
@@ -648,7 +683,7 @@ func inviteFilter(r *http.Request) (ListInvitesFilter, error) {
 		return ListInvitesFilter{}, err
 	}
 	status := r.URL.Query().Get("status")
-	if status == "" {
+	if status == "" || status == "unused" {
 		status = "active"
 	}
 	switch status {

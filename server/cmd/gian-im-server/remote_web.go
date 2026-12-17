@@ -18,6 +18,7 @@ import (
 	"github.com/RichToyo/Gian-IM/server/internal/asks"
 	"github.com/RichToyo/Gian-IM/server/internal/auth"
 	"github.com/RichToyo/Gian-IM/server/internal/config"
+	"github.com/RichToyo/Gian-IM/server/internal/id"
 	"github.com/RichToyo/Gian-IM/server/internal/model"
 	"github.com/RichToyo/Gian-IM/server/internal/store"
 	"github.com/RichToyo/Gian-IM/server/internal/webadmin"
@@ -26,7 +27,7 @@ import (
 	"github.com/RichToyo/Gian-IM/server/internal/ws"
 )
 
-func registerRemoteWeb(mux *http.ServeMux, st store.Store, conn *sql.DB, verifier *auth.Verifier, hub *ws.Hub, cfg *config.Config) error {
+func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, conn *sql.DB, verifier *auth.Verifier, hub *ws.Hub, cfg *config.Config) error {
 	if conn == nil {
 		return errors.New("remote web requires GIAN_IM_STORE=mysql")
 	}
@@ -55,6 +56,18 @@ func registerRemoteWeb(mux *http.ServeMux, st store.Store, conn *sql.DB, verifie
 		}
 		return companyID, nil
 	})
+	if apiSrv != nil {
+		if ms, ok := st.(*store.MySQLStore); ok {
+			apiSrv.SetAdminInviteEnroller(func(ctx context.Context, in api.AdminEnrollInput) (*store.EnrollResult, error) {
+				return ms.EnrollDeviceFromAdminInvite(ctx, store.EnrollInput{
+					CodeHash:    id.HashEnrollmentCode(in.EnrollmentCode),
+					PublicKey:   in.PublicKey,
+					DeviceLabel: in.DeviceLabel,
+					Platform:    in.Platform,
+				})
+			})
+		}
+	}
 	webapi.ConfigureAdmin(webadmin.Deps{
 		Backend:  adminBackend,
 		Sessions: &sqlSessionService{db: conn},

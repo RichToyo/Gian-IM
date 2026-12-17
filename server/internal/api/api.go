@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,19 +18,30 @@ import (
 	"github.com/RichToyo/Gian-IM/server/internal/ws"
 )
 
+type AdminEnrollInput struct {
+	EnrollmentCode string
+	PublicKey      string
+	DeviceLabel    string
+	Platform       model.DevicePlatform
+}
+
+type AdminInviteEnroller func(ctx context.Context, in AdminEnrollInput) (*store.EnrollResult, error)
+
 type Options struct {
 	EnrollRateLimitMax    int
 	EnrollRateLimitWindow time.Duration
 	TrustProxyHeaders     bool
+	EnrollAdminInvite     AdminInviteEnroller
 }
 
 type Server struct {
-	store         store.Store
-	verifier      *auth.Verifier
-	hub           *ws.Hub
-	enrollLimiter *SlidingWindowLimiter
-	idempLocks    *idempotencyLocks
-	trustProxy    bool
+	store             store.Store
+	verifier          *auth.Verifier
+	hub               *ws.Hub
+	enrollLimiter     *SlidingWindowLimiter
+	idempLocks        *idempotencyLocks
+	trustProxy        bool
+	enrollAdminInvite AdminInviteEnroller
 }
 
 func NewServer(s store.Store, verifier *auth.Verifier, hub *ws.Hub, opts Options) *Server {
@@ -42,13 +54,18 @@ func NewServer(s store.Store, verifier *auth.Verifier, hub *ws.Hub, opts Options
 		win = 15 * time.Minute
 	}
 	return &Server{
-		store:         s,
-		verifier:      verifier,
-		hub:           hub,
-		enrollLimiter: NewSlidingWindowLimiter(maxHits, win),
-		idempLocks:    newIdempotencyLocks(),
-		trustProxy:    opts.TrustProxyHeaders,
+		store:             s,
+		verifier:          verifier,
+		hub:               hub,
+		enrollLimiter:     NewSlidingWindowLimiter(maxHits, win),
+		idempLocks:        newIdempotencyLocks(),
+		trustProxy:        opts.TrustProxyHeaders,
+		enrollAdminInvite: opts.EnrollAdminInvite,
 	}
+}
+
+func (s *Server) SetAdminInviteEnroller(fn AdminInviteEnroller) {
+	s.enrollAdminInvite = fn
 }
 
 // RegisterRoutes mounts all 18 Gian-IM v0.1 protocol endpoints (17 REST + /v1/ws).
@@ -158,12 +175,23 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	label := strings.TrimSpace(req.DeviceLabel)
 	res, err := s.store.EnrollDevice(r.Context(), store.EnrollInput{
 		CodeHash:    id.HashEnrollmentCode(req.EnrollmentCode),
 		PublicKey:   req.PublicKey,
-		DeviceLabel: strings.TrimSpace(req.DeviceLabel),
+		DeviceLabel: label,
 		Platform:    platform,
 	})
+	if err != nil && s.enrollAdminInvite != nil {
+		if ae, ok := model.AsAppError(err); ok && ae.Code == model.CodeEnrollmentCodeInvalid {
+			res, err = s.enrollAdminInvite(r.Context(), AdminEnrollInput{
+				EnrollmentCode: req.EnrollmentCode,
+				PublicKey:      req.PublicKey,
+				DeviceLabel:    label,
+				Platform:       platform,
+			})
+		}
+	}
 	if err != nil {
 		WriteError(w, err)
 		return

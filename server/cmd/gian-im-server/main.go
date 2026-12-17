@@ -97,7 +97,7 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	if err := registerRemoteWeb(mux, st, sqlDB, verifier, hub, cfg); err != nil {
+	if err := registerRemoteWeb(mux, apiSrv, st, sqlDB, verifier, hub, cfg); err != nil {
 		log.Fatalf("remote web initialization failed: %v", err)
 	}
 	registerLogoRoutes(mux, cfg.AttachmentRoot)
