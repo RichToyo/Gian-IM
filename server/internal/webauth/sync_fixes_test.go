@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RichToyo/Gian-IM/server/internal/model"
 	"github.com/gorilla/websocket"
 )
 
@@ -197,5 +198,136 @@ func TestMySQLEventsIncludesMemberUpdatedAndAffectedMember(t *testing.T) {
 	}
 	if strings.Contains(q, "e.conversation_id IS NULL AND (e.affected_member_id=?") {
 		t.Fatalf("affected_member_id must not be restricted to conversation_id IS NULL: %s", q)
+	}
+}
+
+type securityNoticeStubExec struct {
+	query string
+	args  []driver.Value
+}
+
+type securityNoticeStubDriver struct {
+	mu          sync.Mutex
+	execs       []securityNoticeStubExec
+	existingCID string
+	committed   bool
+}
+
+func (d *securityNoticeStubDriver) Open(string) (driver.Conn, error) {
+	return &securityNoticeStubConn{d: d}, nil
+}
+
+type securityNoticeStubConn struct{ d *securityNoticeStubDriver }
+
+func (c *securityNoticeStubConn) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }
+func (c *securityNoticeStubConn) Close() error                        { return nil }
+func (c *securityNoticeStubConn) Begin() (driver.Tx, error) {
+	return &securityNoticeStubTx{d: c.d}, nil
+}
+func (c *securityNoticeStubConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &securityNoticeStubTx{d: c.d}, nil
+}
+func (c *securityNoticeStubConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "FROM web_identities") {
+		return &eventsStubRows{cols: []string{"member_id"}, data: [][]driver.Value{{"mem_toyo"}}}, nil
+	}
+	if strings.Contains(query, "FROM conversations WHERE dm_key=?") {
+		if c.d.existingCID == "" {
+			return &eventsStubRows{cols: []string{"id"}}, nil
+		}
+		return &eventsStubRows{cols: []string{"id"}, data: [][]driver.Value{{c.d.existingCID}}}, nil
+	}
+	return nil, driver.ErrSkip
+}
+func (c *securityNoticeStubConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	vals := make([]driver.Value, len(args))
+	for i, a := range args {
+		vals[i] = a.Value
+	}
+	c.d.mu.Lock()
+	c.d.execs = append(c.d.execs, securityNoticeStubExec{query: query, args: vals})
+	c.d.mu.Unlock()
+	return driver.RowsAffected(1), nil
+}
+
+type securityNoticeStubTx struct{ d *securityNoticeStubDriver }
+
+func (t *securityNoticeStubTx) Commit() error {
+	t.d.committed = true
+	return nil
+}
+func (t *securityNoticeStubTx) Rollback() error { return nil }
+
+func TestMySQLInsertSecurityNoticeEmitsCanonicalMessageCreatedPayload(t *testing.T) {
+	drv := &securityNoticeStubDriver{existingCID: "conv_sec_1"}
+	sql.Register("webauth_security_notice_stub", drv)
+	db, err := sql.Open("webauth_security_notice_stub", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	now := time.Date(2026, 12, 17, 9, 31, 27, 573999000, time.UTC)
+	st := NewMySQLStore(db)
+	if err := st.InsertSecurityNotice(context.Background(), "wid_1", "login", "New Web login", now); err != nil {
+		t.Fatal(err)
+	}
+	if !drv.committed {
+		t.Fatal("expected transaction commit")
+	}
+
+	var (
+		msgExec   *securityNoticeStubExec
+		eventExec *securityNoticeStubExec
+	)
+	for i := range drv.execs {
+		switch {
+		case strings.HasPrefix(drv.execs[i].query, "INSERT INTO messages"):
+			msgExec = &drv.execs[i]
+		case strings.HasPrefix(drv.execs[i].query, "INSERT INTO events"):
+			eventExec = &drv.execs[i]
+		}
+	}
+	if msgExec == nil || eventExec == nil {
+		t.Fatalf("expected INSERT INTO messages and INSERT INTO events, got %d execs", len(drv.execs))
+	}
+
+	msgID, _ := msgExec.args[0].(string)
+	clientMsgID, _ := msgExec.args[3].(string)
+	rawPayload, ok := eventExec.args[3].([]byte)
+	if !ok {
+		t.Fatalf("expected []byte event payload, got %T", eventExec.args[3])
+	}
+
+	var got model.MessageCreatedPayload
+	if err := json.Unmarshal(rawPayload, &got); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if got.Message.ID != msgID || got.Message.ID == "" {
+		t.Fatalf("message.id=%q, want %q", got.Message.ID, msgID)
+	}
+	if got.Message.ConversationID != "conv_sec_1" {
+		t.Fatalf("message.conversation_id=%q, want conv_sec_1", got.Message.ConversationID)
+	}
+	if got.Message.SenderMemberID != "mem_toyo" {
+		t.Fatalf("message.sender_member_id=%q, want mem_toyo", got.Message.SenderMemberID)
+	}
+	if got.Message.SenderDeviceID != "" {
+		t.Fatalf("message.sender_device_id=%q, want empty", got.Message.SenderDeviceID)
+	}
+	if got.Message.ClientMsgID != clientMsgID || clientMsgID == "" {
+		t.Fatalf("message.client_msg_id=%q, want %q", got.Message.ClientMsgID, clientMsgID)
+	}
+	if got.Message.Body != "New Web login" {
+		t.Fatalf("message.body=%q, want New Web login", got.Message.Body)
+	}
+	if got.Message.Mentions == nil || len(got.Message.Mentions) != 0 {
+		t.Fatalf("message.mentions=%#v, want empty non-nil slice", got.Message.Mentions)
+	}
+	if !got.Message.CreatedAt.Time.Equal(now.Truncate(time.Millisecond)) {
+		t.Fatalf("message.created_at=%v, want %v", got.Message.CreatedAt.Time, now.Truncate(time.Millisecond))
+	}
+	if !strings.Contains(string(rawPayload), `"created_at":"2026-12-17T09:31:27.573Z"`) {
+		t.Fatalf("unexpected created_at encoding in payload: %s", string(rawPayload))
 	}
 }

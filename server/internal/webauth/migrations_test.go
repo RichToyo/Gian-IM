@@ -10,7 +10,7 @@ import (
 )
 
 func TestWebMigrationsAreEmbeddedAndSplittable(t *testing.T) {
-	for _, name := range []string{"004_web_identity.sql", "005_web_sessions.sql"} {
+	for _, name := range []string{"004_web_identity.sql", "005_web_sessions.sql", "011_backfill_security_notice_events.sql"} {
 		raw, err := fs.ReadFile(migrations.FS, name)
 		if err != nil {
 			t.Fatal(err)

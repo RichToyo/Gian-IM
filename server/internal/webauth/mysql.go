@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/RichToyo/Gian-IM/server/internal/model"
 )
 
 type MySQLStore struct {
@@ -489,15 +491,30 @@ func insertSecurityNoticeTx(ctx context.Context, tx *sql.Tx, identityID, kind, b
 		return err
 	}
 	messageID := "msg_" + randomID()
+	clientMsgID := randomID()
+	createdAt := now.UTC().Truncate(time.Millisecond)
 	payload, _ := json.Marshal(map[string]any{"notice": kind, "description": body})
-	if _, err := tx.ExecContext(ctx, "INSERT INTO messages(id,conversation_id,sender_member_id,sender_device_id,client_msg_id,kind,body,data,mentions) VALUES(?,?,?,NULL,?,'security_notice',?,?,'[]')", messageID, conversationID, memberID, randomID(), body, payload); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO messages(id,conversation_id,sender_member_id,sender_device_id,client_msg_id,kind,body,data,mentions,created_at) VALUES(?,?,?,NULL,?,'security_notice',?,?,'[]',?)", messageID, conversationID, memberID, clientMsgID, body, payload, createdAt); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE conversations SET last_message_id=?,last_message_at=? WHERE id=?", messageID, now, conversationID); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE conversations SET last_message_id=?,last_message_at=? WHERE id=?", messageID, createdAt, conversationID); err != nil {
 		return err
 	}
-	eventPayload, _ := json.Marshal(map[string]any{"message_id": messageID, "kind": "security_notice", "notice": kind})
-	_, err = tx.ExecContext(ctx, "INSERT INTO events(event_id,type,conversation_id,actor_member_id,payload,occurred_at) VALUES(?,'message.created',?,?,?,? )", "evt_"+randomID(), conversationID, memberID, eventPayload, now)
+	eventPayload, err := json.Marshal(model.MessageCreatedPayload{
+		Message: model.Message{
+			ID:             messageID,
+			ConversationID: conversationID,
+			SenderMemberID: memberID,
+			ClientMsgID:    clientMsgID,
+			Body:           body,
+			Mentions:       []string{},
+			CreatedAt:      model.NewTimestamp(createdAt),
+		},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO events(event_id,type,conversation_id,actor_member_id,payload,occurred_at) VALUES(?,'message.created',?,?,?,? )", "evt_"+randomID(), conversationID, memberID, eventPayload, createdAt)
 	return err
 }
 func (s *MySQLStore) SecurityNotices(ctx context.Context, id string) ([]SecurityNotice, error) {
