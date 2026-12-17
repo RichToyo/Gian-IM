@@ -1,0 +1,34 @@
+package webadmin
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/RichToyo/Gian-IM/server/migrations"
+)
+
+func TestMigration006IsStandaloneAndAppendOnly(t *testing.T) {
+	data, err := migrations.FS.ReadFile("006_admin.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := string(data)
+	for _, required := range []string{
+		"CREATE TABLE company_member_roles", "CREATE TABLE admin_invites",
+		"CREATE TABLE admin_channel_companies", "CREATE TABLE admin_bot_external_channels",
+		"CREATE TABLE company_admin_settings", "CREATE TABLE audit_logs",
+		"code_hash", "max_uses", "pending", "audit_logs_no_update", "audit_logs_no_delete",
+	} {
+		if !strings.Contains(schema, required) {
+			t.Errorf("migration 006 missing %q", required)
+		}
+	}
+	for _, forbidden := range []string{"004_web_identity", "005_web_sessions", "web_sessions (", "web_identities ("} {
+		if strings.Contains(schema, forbidden) {
+			t.Errorf("migration 006 depends on later track schema %q", forbidden)
+		}
+	}
+	if strings.Contains(strings.ToLower(schema), "plaintext") || strings.Contains(strings.ToLower(schema), "totp_secret") || strings.Contains(strings.ToLower(schema), "recovery_code") {
+		t.Fatal("migration includes a plaintext secret column")
+	}
+}
