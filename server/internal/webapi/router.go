@@ -1,11 +1,25 @@
 package webapi
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
+
+	"github.com/RichToyo/Gian-IM/server/internal/model"
+	"github.com/RichToyo/Gian-IM/server/internal/store"
 )
 
-type Deps struct{}
+type Deps struct {
+	Store               store.Store
+	DB                  *sql.DB
+	WebAuthMiddleware   func(http.Handler) http.Handler
+	MemberIDFromContext func(context.Context) (string, bool)
+	PublishEvent        func(context.Context, model.Event)
+	AttachmentRoot      string
+	MaxAttachmentBytes  func(context.Context) int64
+	WebSenderDeviceID   func(context.Context, string) (string, error)
+}
 
 func Register(mux *http.ServeMux, deps Deps) {
 	registerAuth(mux, deps)
