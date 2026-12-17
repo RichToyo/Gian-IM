@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -607,7 +608,6 @@ func (s *MySQLStore) ListMembers(ctx context.Context, filter ListMembersFilter) 
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
-	q += " ORDER BY created_at ASC, id ASC"
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -623,7 +623,17 @@ func (s *MySQLStore) ListMembers(ctx context.Context, filter ListMembersFilter) 
 		}
 		out = append(out, *m)
 	}
-	return out, wrapDBErr(rows.Err())
+	if err := rows.Err(); err != nil {
+		return nil, wrapDBErr(err)
+	}
+	// Sort in Go to avoid MySQL filesort ERROR 1038 when JSON metadata exceeds sort_buffer_size.
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Time.Equal(out[j].CreatedAt.Time) {
+			return out[i].CreatedAt.Time.Before(out[j].CreatedAt.Time)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
 }
 
 func (s *MySQLStore) UpdateMemberProfile(ctx context.Context, in UpdateMemberProfileInput) (*model.Member, *model.Event, error) {

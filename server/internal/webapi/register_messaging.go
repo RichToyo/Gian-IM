@@ -316,7 +316,7 @@ func (s *messagingServer) listMembersSQL(ctx context.Context, companyID string, 
 		FROM members m
 		LEFT JOIN company_member_roles r ON r.member_id = m.id AND r.company_id = ?
 		LEFT JOIN web_identities wi ON wi.member_id = m.id AND wi.company_id = ?
-		WHERE ` + strings.Join(where, " AND ") + ` ORDER BY m.created_at ASC, m.id ASC`
+		WHERE ` + strings.Join(where, " AND ")
 	rows, err := s.deps.DB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, nil, err
@@ -364,7 +364,17 @@ func (s *messagingServer) listMembersSQL(ctx context.Context, companyID string, 
 		}
 		members = append(members, m)
 	}
-	return members, roles, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	// Sort in Go to avoid MySQL filesort ERROR 1038 when JSON metadata exceeds sort_buffer_size.
+	sort.Slice(members, func(i, j int) bool {
+		if !members[i].CreatedAt.Time.Equal(members[j].CreatedAt.Time) {
+			return members[i].CreatedAt.Time.Before(members[j].CreatedAt.Time)
+		}
+		return members[i].ID < members[j].ID
+	})
+	return members, roles, nil
 }
 
 func (s *messagingServer) listConversations(w http.ResponseWriter, r *http.Request) {
@@ -481,7 +491,11 @@ func (s *messagingServer) getConversation(w http.ResponseWriter, r *http.Request
 		writeWebError(w, http.StatusInternalServerError, ErrorConflict, "Could not load conversation.")
 		return
 	}
-	members, cursors := s.webMembersAndCursors(r.Context(), result)
+	members, cursors, err := s.webMembersAndCursors(r.Context(), result)
+	if err != nil {
+		writeWebError(w, http.StatusInternalServerError, ErrorConflict, "Could not load conversation members.")
+		return
+	}
 	writeWebJSON(w, http.StatusOK, ConversationResponse{Conversation: summary, Members: members, ReadCursors: cursors})
 }
 
@@ -825,7 +839,20 @@ func (s *messagingServer) listReactions(w http.ResponseWriter, r *http.Request) 
 func (s *messagingServer) conversationSummary(ctx context.Context, item model.ConversationSummary, memberID string) (ConversationSummary, error) {
 	summary := webConversation(item.Conversation)
 	if result, err := s.deps.Store.GetConversation(ctx, item.Conversation.ID, []string{memberID}); err == nil {
-		summary.Members, _ = s.webMembersAndCursors(ctx, result)
+		members, _, err := s.webMembersAndCursors(ctx, result)
+		if err != nil {
+			return ConversationSummary{}, err
+		}
+		summary.Members = members
+	}
+	if summary.Kind == string(model.ConversationKindDM) && !summary.IsSecurity {
+		for i := range summary.Members {
+			if summary.Members[i].ID != memberID {
+				peer := summary.Members[i]
+				summary.Peer = &peer
+				break
+			}
+		}
 	}
 	if item.LastMessage != nil {
 		message := s.webMessage(ctx, *item.LastMessage, memberID)
@@ -935,9 +962,31 @@ func (s *messagingServer) webMessage(ctx context.Context, message model.Message,
 	return out
 }
 
-func (s *messagingServer) webMembersAndCursors(ctx context.Context, result *store.GetConversationResult) ([]Member, []ReadCursor) {
-	all, _ := s.deps.Store.ListMembers(ctx, store.ListMembersFilter{})
-	byID := map[string]model.Member{}
+func (s *messagingServer) webMembersAndCursors(ctx context.Context, result *store.GetConversationResult) ([]Member, []ReadCursor, error) {
+	cursors := make([]ReadCursor, 0, len(result.ReadCursors))
+	for _, cursor := range result.ReadCursors {
+		cursors = append(cursors, webReadCursor(cursor))
+	}
+	if len(result.Members) == 0 {
+		return []Member{}, cursors, nil
+	}
+	ids := make([]string, 0, len(result.Members))
+	for _, membership := range result.Members {
+		ids = append(ids, membership.MemberID)
+	}
+	var (
+		all []model.Member
+		err error
+	)
+	if s.deps.DB != nil {
+		all, err = s.loadMembersByIDSQL(ctx, ids)
+	} else {
+		all, err = s.deps.Store.ListMembers(ctx, store.ListMembersFilter{})
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	byID := make(map[string]model.Member, len(all))
 	for _, member := range all {
 		byID[member.ID] = member
 	}
@@ -948,11 +997,66 @@ func (s *messagingServer) webMembersAndCursors(ctx context.Context, result *stor
 		}
 	}
 	members := s.enrichWebMembers(ctx, rawMembers, nil)
-	cursors := make([]ReadCursor, 0, len(result.ReadCursors))
-	for _, cursor := range result.ReadCursors {
-		cursors = append(cursors, webReadCursor(cursor))
+	return members, cursors, nil
+}
+
+func (s *messagingServer) loadMembersByIDSQL(ctx context.Context, ids []string) ([]model.Member, error) {
+	if len(ids) == 0 {
+		return nil, nil
 	}
-	return members, cursors
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, memberID := range ids {
+		placeholders[i] = "?"
+		args[i] = memberID
+	}
+	q := `SELECT id, kind, handle, display_name, avatar_url, status,
+		owner_member_id, host_device_id, host_label, metadata,
+		created_at, updated_at, offboarded_at
+		FROM members WHERE id IN (` + strings.Join(placeholders, ", ") + `)`
+	rows, err := s.deps.DB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]model.Member, 0, len(ids))
+	for rows.Next() {
+		var m model.Member
+		var avatar, owner, host, label sql.NullString
+		var metadata []byte
+		var createdAt, updatedAt time.Time
+		var offboardedAt sql.NullTime
+		if err := rows.Scan(&m.ID, &m.Kind, &m.Handle, &m.DisplayName, &avatar, &m.Status,
+			&owner, &host, &label, &metadata, &createdAt, &updatedAt, &offboardedAt); err != nil {
+			return nil, err
+		}
+		if avatar.Valid {
+			v := avatar.String
+			m.AvatarURL = &v
+		}
+		if owner.Valid {
+			v := owner.String
+			m.OwnerMemberID = &v
+		}
+		if host.Valid {
+			v := host.String
+			m.HostDeviceID = &v
+		}
+		if label.Valid {
+			v := label.String
+			m.HostLabel = &v
+		}
+		if trimmed := bytes.TrimSpace(metadata); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			m.Metadata = append(json.RawMessage(nil), trimmed...)
+		}
+		m.CreatedAt = model.NewTimestamp(createdAt)
+		m.UpdatedAt = model.NewTimestamp(updatedAt)
+		if offboardedAt.Valid {
+			m.OffboardedAt = model.TimestampPtr(&offboardedAt.Time)
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }
 
 func (s *messagingServer) publishValue(ctx context.Context, event model.Event) {
@@ -1037,7 +1141,25 @@ func (s *messagingServer) writeAttachmentError(w http.ResponseWriter, err error)
 }
 
 func webConversation(conversation model.Conversation) ConversationSummary {
-	return ConversationSummary{ID: conversation.ID, Kind: string(conversation.Kind), Name: conversation.Name, Topic: conversation.Topic, Discoverable: conversation.Discoverable, ArchivedAt: webTimePtr(conversation.ArchivedAt), Members: []Member{}}
+	isSecurity := conversation.Kind == model.ConversationKindDM &&
+		conversation.DMKey != nil &&
+		strings.HasPrefix(*conversation.DMKey, "security:")
+	name := conversation.Name
+	if isSecurity && (name == nil || strings.TrimSpace(*name) == "") {
+		label := "Gian Security"
+		name = &label
+	}
+	return ConversationSummary{
+		ID:           conversation.ID,
+		Kind:         string(conversation.Kind),
+		Name:         name,
+		Topic:        conversation.Topic,
+		DMKey:        conversation.DMKey,
+		IsSecurity:   isSecurity,
+		Discoverable: conversation.Discoverable,
+		ArchivedAt:   webTimePtr(conversation.ArchivedAt),
+		Members:      []Member{},
+	}
 }
 
 func webMember(member model.Member) Member {

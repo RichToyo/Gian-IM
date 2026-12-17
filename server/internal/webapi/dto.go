@@ -248,6 +248,9 @@ type ConversationSummary struct {
 	Kind              string      `json:"kind"`
 	Name              *string     `json:"name"`
 	Topic             *string     `json:"topic"`
+	DMKey             *string     `json:"dm_key,omitempty"`
+	IsSecurity        bool        `json:"is_security,omitempty"`
+	Peer              *Member     `json:"peer,omitempty"`
 	Discoverable      bool        `json:"discoverable"`
 	ArchivedAt        *string     `json:"archived_at"`
 	Members           []Member    `json:"members"`
