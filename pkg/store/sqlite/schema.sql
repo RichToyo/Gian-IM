@@ -1,0 +1,42 @@
+CREATE TABLE IF NOT EXISTS conversations (
+ id TEXT PRIMARY KEY, company TEXT NOT NULL, data BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS company_conversations ON conversations(company,id);
+CREATE TABLE IF NOT EXISTS members (
+ conv TEXT NOT NULL REFERENCES conversations ON DELETE CASCADE,
+ id TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(conv,id)
+);
+CREATE TABLE IF NOT EXISTS messages (
+ id TEXT PRIMARY KEY, conv TEXT NOT NULL REFERENCES conversations ON DELETE CASCADE,
+ sender TEXT NOT NULL, client_msg_id TEXT NOT NULL, seq INTEGER NOT NULL UNIQUE,
+ root_id TEXT REFERENCES messages ON DELETE CASCADE, also_send INTEGER NOT NULL,
+ data BLOB NOT NULL, UNIQUE(conv,sender,client_msg_id)
+);
+CREATE INDEX IF NOT EXISTS timeline ON messages(conv,seq);
+CREATE INDEX IF NOT EXISTS replies ON messages(conv,root_id,seq);
+CREATE TABLE IF NOT EXISTS pins (
+ conv TEXT NOT NULL REFERENCES conversations ON DELETE CASCADE,
+ message TEXT NOT NULL REFERENCES messages ON DELETE CASCADE,
+ data BLOB NOT NULL, PRIMARY KEY(conv,message)
+);
+CREATE TABLE IF NOT EXISTS cursors (
+ conv TEXT NOT NULL, member TEXT NOT NULL, root TEXT NOT NULL, seq INTEGER NOT NULL,
+ PRIMARY KEY(conv,member,root),
+ FOREIGN KEY(conv,member) REFERENCES members ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS personal (
+ conv TEXT NOT NULL, member TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
+ data BLOB NOT NULL, PRIMARY KEY(conv,member,kind,target),
+ FOREIGN KEY(conv,member) REFERENCES members ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS receipts (
+ key TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS counter (
+ id INTEGER PRIMARY KEY CHECK(id=1), seq INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO counter VALUES(1,0);
+CREATE TABLE IF NOT EXISTS events (
+ seq INTEGER PRIMARY KEY, company TEXT NOT NULL, data BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS event_stream ON events(company,seq);
