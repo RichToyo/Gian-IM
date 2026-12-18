@@ -105,6 +105,18 @@ func (h *Handler) CheckWrite(r *http.Request) error {
 	return nil
 }
 
+// AllowSessionRequest applies web protections to an authenticated session
+// when a transport needs to render its own error envelope.
+func (h *Handler) AllowSessionRequest(r *http.Request, session *AuthContext) bool {
+	if session == nil || session.Session.Restricted {
+		return false
+	}
+	if isWrite(r.Method) {
+		return h.CheckWrite(r.WithContext(context.WithValue(r.Context(), contextKey{}, session))) == nil
+	}
+	return r.URL.Path != "/v2/ws" || h.validOrigin(r)
+}
+
 func (h *Handler) validOrigin(r *http.Request) bool {
 	origin := strings.TrimRight(r.Header.Get("Origin"), "/")
 	if origin == "" {

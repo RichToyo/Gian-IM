@@ -5,13 +5,15 @@ import "strings"
 type ErrorCode string
 
 const (
-	Invalid     ErrorCode = "invalid_argument"
-	Forbidden   ErrorCode = "forbidden"
-	NotFound    ErrorCode = "not_found"
-	Conflict    ErrorCode = "conflict"
-	Unavailable ErrorCode = "unavailable"
-	Internal    ErrorCode = "internal"
-	Network     ErrorCode = "network"
+	Unauthenticated    ErrorCode = "unauthenticated"
+	OfflineUnsupported ErrorCode = "offline_unsupported"
+	Invalid            ErrorCode = "invalid_argument"
+	Forbidden          ErrorCode = "forbidden"
+	NotFound           ErrorCode = "not_found"
+	Conflict           ErrorCode = "conflict"
+	Unavailable        ErrorCode = "unavailable"
+	Internal           ErrorCode = "internal"
+	Network            ErrorCode = "network"
 )
 
 type Error struct {

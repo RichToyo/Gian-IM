@@ -2,9 +2,12 @@ FROM golang:1.26-alpine AS builder
 
 WORKDIR /src
 COPY go.mod go.sum ./
+COPY server/go.mod server/go.sum ./server/
+WORKDIR /src/server
 RUN go mod download
 
-COPY . .
+COPY pkg /src/pkg
+COPY server .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o /out/gian-im-server ./cmd/gian-im-server \
  && CGO_ENABLED=0 GOOS=linux go build -trimpath -o /out/gian-im-admin ./cmd/gian-im-admin
 

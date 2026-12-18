@@ -2,7 +2,10 @@ module github.com/RichToyo/Gian-IM/server
 
 go 1.26.4
 
+replace github.com/RichToyo/Gian-IM => ..
+
 require (
+	github.com/RichToyo/Gian-IM v0.0.0
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/gorilla/websocket v1.5.3
 	golang.org/x/crypto v0.61.0

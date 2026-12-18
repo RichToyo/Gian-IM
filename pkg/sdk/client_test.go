@@ -2,7 +2,6 @@ package sdk_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -92,9 +91,9 @@ func TestFanout(t *testing.T) {
 	}
 }
 
-func TestRemoteStub(t *testing.T) {
+func TestRemoteRequiresConfiguration(t *testing.T) {
 	client, err := sdk.NewRemote(sdk.RemoteConfig{})
-	if client != nil || !errors.Is(err, sdk.ErrRemoteNotImplemented) {
+	if client != nil || err == nil {
 		t.Fatal(client, err)
 	}
 }

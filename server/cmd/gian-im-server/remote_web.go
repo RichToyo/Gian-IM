@@ -21,6 +21,7 @@ import (
 	"github.com/RichToyo/Gian-IM/server/internal/id"
 	"github.com/RichToyo/Gian-IM/server/internal/model"
 	"github.com/RichToyo/Gian-IM/server/internal/store"
+	"github.com/RichToyo/Gian-IM/server/internal/v2bridge"
 	"github.com/RichToyo/Gian-IM/server/internal/webadmin"
 	"github.com/RichToyo/Gian-IM/server/internal/webapi"
 	"github.com/RichToyo/Gian-IM/server/internal/webauth"
@@ -41,6 +42,11 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 		return fmt.Errorf("initialize web auth: %w", err)
 	}
 	webHandler := webauth.NewHandler(webService)
+	if os.Getenv("GIAN_IM_V2_ENABLED") == "true" {
+		if err := v2bridge.Register(context.Background(), mux, conn, verifier, webHandler, cfg.AutoMigrate); err != nil {
+			return fmt.Errorf("initialize V2: %w", err)
+		}
+	}
 	var (
 		publishEvent      func(context.Context, model.Event)
 		isDeviceConnected func(string) bool

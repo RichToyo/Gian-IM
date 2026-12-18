@@ -56,10 +56,21 @@ func (s *Service) DeleteConversation(ctx context.Context, x c.DeleteConversation
 		if m.member.Role != c.Owner {
 			return fail(c.Forbidden, "owner required")
 		}
+		members, err := m.ListMembers(ctx, m.conv.ID)
+		if err != nil {
+			return err
+		}
+		var audience []c.Actor
+		for _, member := range members {
+			audience = append(audience, member.Actor)
+		}
 		if err := m.DeleteConversation(m.conv.ID); err != nil {
 			return err
 		}
-		return m.emit(c.ConversationDeleted, m.conv)
+		return m.emit(c.ConversationDeleted, struct {
+			c.Conversation
+			Audience []c.Actor `json:"audience"`
+		}{m.conv, audience})
 	}, nil)
 }
 

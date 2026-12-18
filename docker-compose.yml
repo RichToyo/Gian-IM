@@ -24,8 +24,8 @@ services:
 
   gian-im-server:
     build:
-      context: ./server
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: server/Dockerfile
     restart: unless-stopped
     depends_on:
       mysql:
