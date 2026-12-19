@@ -138,6 +138,11 @@ func (s *messagingServer) listMembers(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	switch strings.ToLower(strings.TrimSpace(q.Get("include_avatars"))) {
+	case "1", "true", "yes":
+	default:
+		members = model.StripMembersInlineAvatars(members, model.DefaultMaxInlineDataURLBytes)
+	}
 	writeWebJSON(w, http.StatusOK, MembersResponse{Members: s.enrichWebMembers(r.Context(), members, roles)})
 }
 

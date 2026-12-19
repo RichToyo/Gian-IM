@@ -412,6 +412,16 @@ func (s *MemoryStore) GetMe(ctx context.Context, deviceID string) (*MeResult, er
 	}, nil
 }
 
+func (s *MemoryStore) GetMember(ctx context.Context, memberID string) (*model.Member, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m, ok := s.members[memberID]
+	if !ok {
+		return nil, model.NewError(model.CodeNotFound, "Member not found.")
+	}
+	return cloneMember(m), nil
+}
+
 func (s *MemoryStore) ListMembers(ctx context.Context, filter ListMembersFilter) ([]model.Member, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

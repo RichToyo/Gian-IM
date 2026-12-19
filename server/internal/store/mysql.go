@@ -621,6 +621,17 @@ func (s *MySQLStore) ResolveCompanyID(ctx context.Context, memberID string) (str
 	return "", sql.ErrNoRows
 }
 
+func (s *MySQLStore) GetMember(ctx context.Context, memberID string) (*model.Member, error) {
+	m, err := scanMemberRow(s.db.QueryRowContext(ctx, selectMemberSQL+" WHERE id = ?", memberID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, model.NewError(model.CodeNotFound, "Member not found.")
+		}
+		return nil, wrapDBErr(err)
+	}
+	return m, nil
+}
+
 func (s *MySQLStore) ListMembers(ctx context.Context, filter ListMembersFilter) ([]model.Member, error) {
 	var where []string
 	var args []any

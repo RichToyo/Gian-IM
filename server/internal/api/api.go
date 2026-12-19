@@ -103,6 +103,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// 3-4. Identity & Directory
 	mux.Handle("GET /v1/me", authed(s.handleGetMe))
 	mux.Handle("GET /v1/members", authed(s.handleListMembers))
+	mux.Handle("GET /v1/members/{id}", authed(s.handleGetMember))
 	mux.Handle("PATCH /v1/members/me", authed(s.handleUpdateProfile))
 
 	// 5-6. Hosted Bot Lifecycle
@@ -242,6 +243,10 @@ func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
 	if res.HostedBots == nil {
 		res.HostedBots = []model.Member{}
 	}
+	hostedBots := res.HostedBots
+	if !parseBoolQuery(r.URL.Query().Get("include_avatars")) {
+		hostedBots = model.StripMembersInlineAvatars(hostedBots, model.DefaultMaxInlineDataURLBytes)
+	}
 	companyID := ""
 	if s.companyResolver != nil {
 		if id, err := s.companyResolver(r.Context(), p.Member.ID); err == nil {
@@ -258,7 +263,7 @@ func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
 		"company_id":  companyID,
 		"member":      res.Member,
 		"device":      res.Device,
-		"hosted_bots": res.HostedBots,
+		"hosted_bots": hostedBots,
 		"latest_seq":  res.LatestSeq,
 	})
 }
@@ -297,7 +302,58 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 	if members == nil {
 		members = []model.Member{}
 	}
+	if !parseBoolQuery(q.Get("include_avatars")) {
+		members = model.StripMembersInlineAvatars(members, model.DefaultMaxInlineDataURLBytes)
+	}
 	WriteJSON(w, http.StatusOK, map[string]any{"members": members})
+}
+
+// --- 6.4b GET /v1/members/:id ---
+
+func (s *Server) handleGetMember(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	memberID := strings.TrimSpace(r.PathValue("id"))
+	if memberID == "" {
+		WriteError(w, model.NewError(model.CodeInvalidArgument, "member id is required."))
+		return
+	}
+	if memberID == "me" {
+		memberID = p.Member.ID
+	}
+	member, err := s.getMemberByID(r.Context(), memberID)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"member": member})
+}
+
+func (s *Server) getMemberByID(ctx context.Context, memberID string) (*model.Member, error) {
+	if getter, ok := s.store.(interface {
+		GetMember(context.Context, string) (*model.Member, error)
+	}); ok {
+		return getter.GetMember(ctx, memberID)
+	}
+	members, err := s.store.ListMembers(ctx, store.ListMembersFilter{})
+	if err != nil {
+		return nil, err
+	}
+	for i := range members {
+		if members[i].ID == memberID {
+			m := members[i]
+			return &m, nil
+		}
+	}
+	return nil, model.NewError(model.CodeNotFound, "Member not found.")
+}
+
+func parseBoolQuery(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
 }
 
 type updateProfileRequest struct {
