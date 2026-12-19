@@ -74,6 +74,41 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	for _, col := range []struct {
+		table, name, ddl string
+	}{
+		{"im_v2_conversations", "dm_key", "ALTER TABLE im_v2_conversations ADD COLUMN dm_key VARBINARY(512) NULL"},
+		{"im_v2_conversations", "discoverable", "ALTER TABLE im_v2_conversations ADD COLUMN discoverable BOOLEAN NOT NULL DEFAULT FALSE"},
+		{"im_v2_personal", "done", "ALTER TABLE im_v2_personal ADD COLUMN done BOOLEAN NOT NULL DEFAULT FALSE"},
+	} {
+		var count int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.COLUMNS
+			WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`, col.table, col.name).Scan(&count); err != nil {
+			return err
+		}
+		if count == 0 {
+			if _, err := s.db.ExecContext(ctx, col.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	for _, idx := range []struct {
+		table, name, ddl string
+	}{
+		{"im_v2_conversations", "uq_im_v2_company_dm_key", "ALTER TABLE im_v2_conversations ADD UNIQUE KEY uq_im_v2_company_dm_key (company, dm_key)"},
+		{"im_v2_conversations", "idx_im_v2_company_discoverable", "ALTER TABLE im_v2_conversations ADD INDEX idx_im_v2_company_discoverable (company, discoverable)"},
+	} {
+		var count int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.STATISTICS
+			WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?`, idx.table, idx.name).Scan(&count); err != nil {
+			return err
+		}
+		if count == 0 {
+			if _, err := s.db.ExecContext(ctx, idx.ddl); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

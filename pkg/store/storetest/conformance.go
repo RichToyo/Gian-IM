@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	c "github.com/RichToyo/Gian-IM/pkg/contract"
 	"github.com/RichToyo/Gian-IM/pkg/core"
@@ -348,5 +349,250 @@ func Run(t *testing.T, newStore func(*testing.T) store.Store) {
 			}
 			return err
 		}))
+	})
+
+	t.Run("dm idempotent and symmetric", func(t *testing.T) {
+		ctx := t.Context()
+		s := core.New(newStore(t), nil, nil)
+		dm1, err := s.GetOrCreateDM(ctx, c.GetOrCreateDMCmd{
+			OpID: "dm-1", Actor: owner, CompanyID: "co",
+			PeerMemberID: peer.ID, PeerKind: c.Bot, PeerHostID: peer.HostID,
+		})
+		check(t, err)
+		if dm1.Kind != c.DM || dm1.DMKey != c.DMKey(owner.ID, peer.ID) {
+			t.Fatal(dm1)
+		}
+		// Same op_id replay returns same DM.
+		dmReplay, err := s.GetOrCreateDM(ctx, c.GetOrCreateDMCmd{
+			OpID: "dm-1", Actor: owner, CompanyID: "co",
+			PeerMemberID: peer.ID, PeerKind: c.Bot, PeerHostID: peer.HostID,
+		})
+		check(t, err)
+		if dmReplay.ID != dm1.ID {
+			t.Fatalf("replay created new DM: %s != %s", dmReplay.ID, dm1.ID)
+		}
+		// Symmetric call from peer with new op_id returns exact same DM without duplicate events.
+		beforeSeq, err := s.LatestSeq(ctx, "co")
+		check(t, err)
+		dmSym, err := s.GetOrCreateDM(ctx, c.GetOrCreateDMCmd{
+			OpID: "dm-sym", Actor: peer, CompanyID: "co",
+			PeerMemberID: owner.ID, PeerKind: c.Human,
+		})
+		check(t, err)
+		if dmSym.ID != dm1.ID {
+			t.Fatalf("symmetric call created new DM: %s != %s", dmSym.ID, dm1.ID)
+		}
+		afterSeq, err := s.LatestSeq(ctx, "co")
+		check(t, err)
+		if afterSeq != beforeSeq {
+			t.Fatalf("symmetric DM emitted extra events: %d -> %d", beforeSeq, afterSeq)
+		}
+		members, err := s.ListMembers(ctx, dm1.ID)
+		check(t, err)
+		if len(members) != 2 || !c.IsLocalFallbackEligible(members, peer.HostID) {
+			t.Fatalf("unexpected DM members or fallback eligibility: %+v", members)
+		}
+		// Bot-initiated DM with human still grants human Owner role for Dynamic A+.
+		otherHuman := c.Actor{Kind: c.Human, ID: "alice"}
+		dmBotFirst, err := s.GetOrCreateDM(ctx, c.GetOrCreateDMCmd{
+			OpID: "dm-bot-first", Actor: peer, CompanyID: "co",
+			PeerMemberID: otherHuman.ID, PeerKind: c.Human,
+		})
+		check(t, err)
+		members2, err := s.ListMembers(ctx, dmBotFirst.ID)
+		check(t, err)
+		if !c.IsLocalFallbackEligible(members2, peer.HostID) {
+			t.Fatalf("bot-initiated DM should still be local fallback eligible: %+v", members2)
+		}
+		// Self-DM rejected.
+		_, err = s.GetOrCreateDM(ctx, c.GetOrCreateDMCmd{
+			OpID: "dm-self", Actor: owner, CompanyID: "co", PeerMemberID: owner.ID,
+		})
+		wantCode(t, err, c.Invalid)
+	})
+
+	t.Run("discoverable channels and self-join", func(t *testing.T) {
+		ctx := t.Context()
+		s := core.New(newStore(t), nil, nil)
+		pub, err := s.CreateConversation(ctx, c.CreateConversationCmd{
+			OpID: "pub", Actor: owner, CompanyID: "co", Kind: c.Channel,
+			Name: "engineering", Topic: "backend systems", Discoverable: true,
+		})
+		check(t, err)
+		priv, err := s.CreateConversation(ctx, c.CreateConversationCmd{
+			OpID: "priv", Actor: owner, CompanyID: "co", Kind: c.Channel,
+			Name: "secret", Topic: "private", Discoverable: false,
+		})
+		check(t, err)
+		arch, err := s.CreateConversation(ctx, c.CreateConversationCmd{
+			OpID: "arch", Actor: owner, CompanyID: "co", Kind: c.Channel,
+			Name: "old-eng", Topic: "legacy", Discoverable: true,
+		})
+		check(t, err)
+		check(t, s.UpdateConversation(ctx, c.UpdateConversationCmd{
+			OpID: "arch-upd", Actor: owner, ConversationID: arch.ID,
+			Name: arch.Name, Topic: arch.Topic, Discoverable: true, Archived: true,
+		}))
+
+		list, err := s.ListDiscoverableChannels(ctx, "co", "")
+		check(t, err)
+		if len(list) != 1 || list[0].ID != pub.ID {
+			t.Fatalf("discoverable list = %+v", list)
+		}
+		filtered, err := s.ListDiscoverableChannels(ctx, "co", "BACKEND")
+		check(t, err)
+		if len(filtered) != 1 || filtered[0].ID != pub.ID {
+			t.Fatalf("filtered discoverable = %+v", filtered)
+		}
+		empty, err := s.ListDiscoverableChannels(ctx, "co", "nomatch")
+		check(t, err)
+		if len(empty) != 0 {
+			t.Fatalf("expected empty discoverable filter, got %+v", empty)
+		}
+
+		joiner := c.Actor{Kind: c.Human, ID: "joiner"}
+		// Non-discoverable and archived cannot be joined.
+		wantCode(t, s.JoinConversation(ctx, c.JoinConversationCmd{OpID: "j-priv", Actor: joiner, ConversationID: priv.ID}), c.Forbidden)
+		wantCode(t, s.JoinConversation(ctx, c.JoinConversationCmd{OpID: "j-arch", Actor: joiner, ConversationID: arch.ID}), c.Conflict)
+		// Discoverable channel self-join succeeds and is idempotent.
+		check(t, s.JoinConversation(ctx, c.JoinConversationCmd{OpID: "j-pub", Actor: joiner, ConversationID: pub.ID}))
+		check(t, s.JoinConversation(ctx, c.JoinConversationCmd{OpID: "j-pub-2", Actor: joiner, ConversationID: pub.ID}))
+		m, err := s.GetMember(ctx, pub.ID, joiner.ID)
+		check(t, err)
+		if m.Role != c.Participant {
+			t.Fatalf("expected participant role, got %+v", m)
+		}
+	})
+
+	t.Run("search messages visibility and tombstones", func(t *testing.T) {
+		ctx := t.Context()
+		s := core.New(newStore(t), nil, nil)
+		c1, err := s.CreateConversation(ctx, c.CreateConversationCmd{OpID: "c1", Actor: owner, CompanyID: "co", Kind: c.Channel, Name: "c1"})
+		check(t, err)
+		c2, err := s.CreateConversation(ctx, c.CreateConversationCmd{OpID: "c2", Actor: owner, CompanyID: "co", Kind: c.Channel, Name: "c2"})
+		check(t, err)
+		check(t, s.UpsertMember(ctx, c.UpsertMemberCmd{OpID: "add-peer", Actor: owner, ConversationID: c1.ID, Member: c.Member{Actor: peer}}))
+
+		m1, err := s.SendMessage(ctx, c.SendMessageCmd{Actor: owner, ConversationID: c1.ID, ClientMsgID: "m1", Body: "Alpha needle in c1"})
+		check(t, err)
+		m2, err := s.SendMessage(ctx, c.SendMessageCmd{Actor: owner, ConversationID: c1.ID, ClientMsgID: "m2", Body: "Deleted needle in c1"})
+		check(t, err)
+		check(t, s.DeleteMessage(ctx, c.DeleteMessageCmd{OpID: "del-m2", Actor: owner, ConversationID: c1.ID, MessageID: m2.ID}))
+		_, err = s.SendMessage(ctx, c.SendMessageCmd{Actor: owner, ConversationID: c2.ID, ClientMsgID: "m3", Body: "Secret needle in c2"})
+		check(t, err)
+
+		// Owner sees both live messages (m1 and m3), NOT deleted tombstone m2.
+		resOwner, err := s.SearchMessages(ctx, "co", "", []string{owner.ID}, "NEEDLE", 10)
+		check(t, err)
+		if len(resOwner) != 2 || resOwner[0].Body != "Secret needle in c2" || resOwner[1].ID != m1.ID {
+			t.Fatalf("owner search = %+v", resOwner)
+		}
+		// Peer only has membership in c1, so sees only m1.
+		resPeer, err := s.SearchMessages(ctx, "co", "", []string{peer.ID}, "needle", 10)
+		check(t, err)
+		if len(resPeer) != 1 || resPeer[0].ID != m1.ID {
+			t.Fatalf("peer search = %+v", resPeer)
+		}
+		// Limit respected.
+		resLim, err := s.SearchMessages(ctx, "co", "", []string{owner.ID}, "needle", 1)
+		check(t, err)
+		if len(resLim) != 1 {
+			t.Fatalf("limit=1 returned %d", len(resLim))
+		}
+		// Other company returns nothing.
+		resOther, err := s.SearchMessages(ctx, "other-co", "", []string{owner.ID}, "needle", 10)
+		check(t, err)
+		if len(resOther) != 0 {
+			t.Fatalf("cross-company search leaked: %+v", resOther)
+		}
+	})
+
+	t.Run("saved item done", func(t *testing.T) {
+		f := setup(t)
+		ctx := t.Context()
+		msg := f.send("later-msg", "", false)
+		wantCode(t, f.SetSavedDone(ctx, c.SetSavedDoneCmd{OpID: "d0", Actor: owner, ConversationID: f.id, MessageID: msg.ID, Done: true}), c.NotFound)
+		check(t, f.SetSaved(ctx, c.SetSavedCmd{OpID: "s1", Actor: owner, ConversationID: f.id, MessageID: msg.ID, Saved: true}))
+		items, err := f.ListSaved(ctx, f.id, owner.ID)
+		check(t, err)
+		if len(items) != 1 || items[0].Done {
+			t.Fatalf("expected Done=false, got %+v", items)
+		}
+		check(t, f.SetSavedDone(ctx, c.SetSavedDoneCmd{OpID: "d1", Actor: owner, ConversationID: f.id, MessageID: msg.ID, Done: true}))
+		items, err = f.ListSaved(ctx, f.id, owner.ID)
+		check(t, err)
+		if len(items) != 1 || !items[0].Done {
+			t.Fatalf("expected Done=true, got %+v", items)
+		}
+		check(t, f.SetSavedDone(ctx, c.SetSavedDoneCmd{OpID: "d2", Actor: owner, ConversationID: f.id, MessageID: msg.ID, Done: false}))
+		items, err = f.ListSaved(ctx, f.id, owner.ID)
+		check(t, err)
+		if len(items) != 1 || items[0].Done {
+			t.Fatalf("expected Done=false after unmark, got %+v", items)
+		}
+	})
+
+	t.Run("ask lifecycle", func(t *testing.T) {
+		f := setup(t)
+		ctx := t.Context()
+		exp := time.Now().UTC().Add(time.Hour)
+		ask, err := f.PublishAsk(ctx, c.PublishAskCmd{
+			OpID: "pub-1", Actor: peer, ConversationID: f.id,
+			RecipientID: owner.ID, Prompt: "Deploy to prod?",
+			Options: []c.AskOption{{ID: "yes", Label: "Approve"}, {ID: "no", Label: "Reject"}},
+			AllowText: true, ExpiresAt: &exp,
+		})
+		check(t, err)
+		if ask.Status != c.AskStatusPending || ask.SourceMemberID != peer.ID || ask.RecipientID != owner.ID {
+			t.Fatalf("unexpected ask: %+v", ask)
+		}
+		// Pending visible to both recipient and source.
+		pendOwner, err := f.ListPendingAsks(ctx, "co", f.id, []string{owner.ID})
+		check(t, err)
+		pendPeer, err := f.ListPendingAsks(ctx, "co", f.id, []string{peer.ID})
+		check(t, err)
+		if len(pendOwner) != 1 || len(pendPeer) != 1 || pendOwner[0].ID != ask.ID {
+			t.Fatalf("pending asks mismatch: owner=%+v peer=%+v", pendOwner, pendPeer)
+		}
+		// Non-recipient cannot answer.
+		_, err = f.AnswerAsk(ctx, c.AnswerAskCmd{OpID: "ans-bad", Actor: peer, ConversationID: f.id, AskID: ask.ID, SelectedOptionID: "yes"})
+		wantCode(t, err, c.Forbidden)
+		// Invalid option rejected.
+		_, err = f.AnswerAsk(ctx, c.AnswerAskCmd{OpID: "ans-opt", Actor: owner, ConversationID: f.id, AskID: ask.ID, SelectedOptionID: "bogus"})
+		wantCode(t, err, c.Invalid)
+		// Valid answer transitions to answered.
+		answered, err := f.AnswerAsk(ctx, c.AnswerAskCmd{OpID: "ans-1", Actor: owner, ConversationID: f.id, AskID: ask.ID, SelectedOptionID: "yes", Answer: "ship it"})
+		check(t, err)
+		if answered.Status != c.AskStatusAnswered || answered.SelectedOptionID != "yes" || answered.Answer != "ship it" || answered.AnsweredAt == nil {
+			t.Fatalf("unexpected answered ask: %+v", answered)
+		}
+		// Double answer with new OpID rejected.
+		_, err = f.AnswerAsk(ctx, c.AnswerAskCmd{OpID: "ans-2", Actor: owner, ConversationID: f.id, AskID: ask.ID, SelectedOptionID: "no"})
+		wantCode(t, err, c.Conflict)
+		// Ack transitions to acked and removes from pending.
+		acked, err := f.AckAsk(ctx, c.AckAskCmd{OpID: "ack-1", Actor: peer, ConversationID: f.id, AskID: ask.ID})
+		check(t, err)
+		if acked.Status != c.AskStatusAcked || acked.AckedAt == nil {
+			t.Fatalf("unexpected acked ask: %+v", acked)
+		}
+		pendAfter, err := f.ListPendingAsks(ctx, "co", f.id, []string{owner.ID, peer.ID})
+		check(t, err)
+		if len(pendAfter) != 0 {
+			t.Fatalf("expected no pending asks after ack, got %+v", pendAfter)
+		}
+		// Cancel flow.
+		ask2, err := f.PublishAsk(ctx, c.PublishAskCmd{
+			OpID: "pub-2", Actor: peer, ConversationID: f.id,
+			RecipientID: owner.ID, Prompt: "Cancel me",
+		})
+		check(t, err)
+		cancelled, err := f.CancelAsk(ctx, c.CancelAskCmd{OpID: "can-1", Actor: peer, ConversationID: f.id, AskID: ask2.ID})
+		check(t, err)
+		if cancelled.Status != c.AskStatusCancelled {
+			t.Fatalf("unexpected cancelled ask: %+v", cancelled)
+		}
+		_, err = f.AnswerAsk(ctx, c.AnswerAskCmd{OpID: "ans-cancelled", Actor: owner, ConversationID: f.id, AskID: ask2.ID, Answer: "late"})
+		wantCode(t, err, c.Conflict)
+		f.events(c.AskUpdated, c.AskUpdated, c.AskUpdated, c.AskUpdated, c.AskUpdated)
 	})
 }

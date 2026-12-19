@@ -29,12 +29,15 @@ type AdminEnrollInput struct {
 
 type AdminInviteEnroller func(ctx context.Context, in AdminEnrollInput) (*store.EnrollResult, error)
 
+type CompanyResolver func(ctx context.Context, memberID string) (string, error)
+
 type Options struct {
 	EnrollRateLimitMax    int
 	EnrollRateLimitWindow time.Duration
 	TrustProxyHeaders     bool
 	EnrollAdminInvite     AdminInviteEnroller
 	Reactions             *reactions.Service
+	CompanyResolver       CompanyResolver
 }
 
 type Server struct {
@@ -46,6 +49,7 @@ type Server struct {
 	trustProxy        bool
 	enrollAdminInvite AdminInviteEnroller
 	reactions         *reactions.Service
+	companyResolver   CompanyResolver
 }
 
 func NewServer(s store.Store, verifier *auth.Verifier, hub *ws.Hub, opts Options) *Server {
@@ -66,6 +70,7 @@ func NewServer(s store.Store, verifier *auth.Verifier, hub *ws.Hub, opts Options
 		trustProxy:        opts.TrustProxyHeaders,
 		enrollAdminInvite: opts.EnrollAdminInvite,
 		reactions:         opts.Reactions,
+		companyResolver:   opts.CompanyResolver,
 	}
 }
 
@@ -75,6 +80,10 @@ func (s *Server) SetAdminInviteEnroller(fn AdminInviteEnroller) {
 
 func (s *Server) SetReactionService(svc *reactions.Service) {
 	s.reactions = svc
+}
+
+func (s *Server) SetCompanyResolver(fn CompanyResolver) {
+	s.companyResolver = fn
 }
 
 // RegisterRoutes mounts all 18 Gian-IM v0.1 protocol endpoints (17 REST + /v1/ws).
@@ -233,7 +242,20 @@ func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
 	if res.HostedBots == nil {
 		res.HostedBots = []model.Member{}
 	}
+	companyID := ""
+	if s.companyResolver != nil {
+		if id, err := s.companyResolver(r.Context(), p.Member.ID); err == nil {
+			companyID = id
+		}
+	} else if cr, ok := s.store.(interface {
+		ResolveCompanyID(context.Context, string) (string, error)
+	}); ok {
+		if id, err := cr.ResolveCompanyID(r.Context(), p.Member.ID); err == nil {
+			companyID = id
+		}
+	}
 	WriteJSON(w, http.StatusOK, map[string]any{
+		"company_id":  companyID,
 		"member":      res.Member,
 		"device":      res.Device,
 		"hosted_bots": res.HostedBots,

@@ -33,6 +33,8 @@ type API interface {
 	store.Reader
 	store.EventLog
 	CreateConversation(context.Context, c.CreateConversationCmd) (c.Conversation, error)
+	GetOrCreateDM(context.Context, c.GetOrCreateDMCmd) (c.Conversation, error)
+	JoinConversation(context.Context, c.JoinConversationCmd) error
 	UpdateConversation(context.Context, c.UpdateConversationCmd) error
 	DeleteConversation(context.Context, c.DeleteConversationCmd) error
 	UpsertMember(context.Context, c.UpsertMemberCmd) error
@@ -47,7 +49,12 @@ type API interface {
 	MarkAllThreadsRead(context.Context, c.MarkAllThreadsReadCmd) error
 	SetThreadFollow(context.Context, c.SetThreadFollowCmd) error
 	SetSaved(context.Context, c.SetSavedCmd) error
+	SetSavedDone(context.Context, c.SetSavedDoneCmd) error
 	SaveDraft(context.Context, c.SaveDraftCmd) error
+	PublishAsk(context.Context, c.PublishAskCmd) (c.Ask, error)
+	AnswerAsk(context.Context, c.AnswerAskCmd) (c.Ask, error)
+	AckAsk(context.Context, c.AckAskCmd) (c.Ask, error)
+	CancelAsk(context.Context, c.CancelAskCmd) (c.Ask, error)
 }
 
 var _ API = (*Service)(nil)
@@ -130,7 +137,13 @@ func (s *Service) apply(ctx context.Context, actor c.Actor, id, key string, cmd 
 	}
 	digest := fmt.Sprintf("%x", sha256.Sum256(data))
 	scope, _ := json.Marshal([]string{fmt.Sprintf("%T", cmd), id, string(actor.Kind), actor.ID, key})
-	_, creating := cmd.(c.CreateConversationCmd)
+	var companyScoped, selfJoin bool
+	switch cmd.(type) {
+	case c.CreateConversationCmd, c.GetOrCreateDMCmd:
+		companyScoped = true
+	case c.JoinConversationCmd:
+		selfJoin = true
+	}
 	wrote := false
 	err = s.db.Update(ctx, func(tx store.Tx) error {
 		m := &mutation{Tx: tx, now: s.clock.Now().UTC()}
@@ -146,18 +159,20 @@ func (s *Service) apply(ctx context.Context, actor c.Actor, id, key string, cmd 
 				return nil
 			}
 		}
-		if !creating {
+		if !companyScoped {
 			var err error
 			m.conv, err = tx.GetConversation(ctx, id)
 			if err != nil {
 				return err
 			}
-			m.member, err = tx.GetMember(ctx, id, actor.ID)
-			if absent(err) || err == nil && m.member.Actor.Kind != actor.Kind {
-				return fail(c.Forbidden, "membership required")
-			}
-			if err != nil {
-				return err
+			if !selfJoin {
+				m.member, err = tx.GetMember(ctx, id, actor.ID)
+				if absent(err) || err == nil && m.member.Actor.Kind != actor.Kind {
+					return fail(c.Forbidden, "membership required")
+				}
+				if err != nil {
+					return err
+				}
 			}
 		}
 		if ok {

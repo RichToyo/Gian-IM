@@ -85,7 +85,7 @@ func remote(t *testing.T, config sdk.RemoteConfig) *fixture {
 
 func (f *fixture) room(t *testing.T, kind c.ConversationKind, host string) string {
 	t.Helper()
-	v, err := f.CreateConversation(t.Context(), c.CreateConversationCmd{CompanyID: "spoof", Actor: c.Actor{ID: "not-owner", Kind: c.Bot}, Kind: kind, OpID: string(kind)})
+	v, err := f.CreateConversation(t.Context(), c.CreateConversationCmd{CompanyID: "spoof", Kind: kind, OpID: string(kind)})
 	check(t, err)
 	if v.CompanyID != "co" {
 		t.Fatal(v)
@@ -343,4 +343,39 @@ func TestLostAckAndPlacementChange(t *testing.T) {
 	f.status.Store(503)
 	_, err = f.SendMessage(ctx, send(id, "deny"))
 	want(t, err, c.OfflineUnsupported)
+}
+
+func TestActorMismatchRejectedAndBotHeaderAutoSet(t *testing.T) {
+	ctx := t.Context()
+	f := remote(t, sdk.RemoteConfig{})
+	// Mismatched actor on any command is rejected with 403 Forbidden.
+	_, err := f.CreateConversation(ctx, c.CreateConversationCmd{
+		OpID: "spoof", Actor: c.Actor{ID: "not-owner", Kind: c.Human}, Kind: c.Channel,
+	})
+	want(t, err, c.Forbidden)
+
+	// Verify Remote automatically sets X-Gian-As-Bot-Id BEFORE signing when Actor.Kind == Bot.
+	var seenHeaderBeforeSign string
+	var seenHeaderOnServer string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHeaderOnServer = r.Header.Get(c.HeaderAsBotID)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(c.Message{ID: "m1", ClientMsgID: "c1", ConversationID: "conv1"})
+	}))
+	defer srv.Close()
+	client, err := sdk.NewRemote(sdk.RemoteConfig{
+		BaseURL: srv.URL,
+		SignRequest: func(req *http.Request, _ []byte) error {
+			seenHeaderBeforeSign = req.Header.Get(c.HeaderAsBotID)
+			return nil
+		},
+	})
+	check(t, err)
+	_, err = client.SendMessage(ctx, c.SendMessageCmd{
+		Actor: c.Actor{Kind: c.Bot, ID: "bot_42"}, ConversationID: "conv1", ClientMsgID: "c1", Body: "hi",
+	})
+	check(t, err)
+	if seenHeaderBeforeSign != "bot_42" || seenHeaderOnServer != "bot_42" {
+		t.Fatalf("expected X-Gian-As-Bot-Id=bot_42 before sign (%q) and on server (%q)", seenHeaderBeforeSign, seenHeaderOnServer)
+	}
 }

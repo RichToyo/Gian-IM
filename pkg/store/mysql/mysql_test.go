@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -90,17 +91,37 @@ func TestMySQL(t *testing.T) {
 				return err
 			}
 			ask := c.Ask{ConversationID: "ask-test", ID: "a", Prompt: "test"}
-			if err := tx.(AskTx).PutAsk(ask); err != nil {
+			if err := tx.PutAsk(ask); err != nil {
 				return err
 			}
-			got, err := tx.(AskTx).GetAsk(ctx, "ask-test", "a")
-			if err != nil || got != ask {
+			got, err := tx.GetAsk(ctx, "ask-test", "a")
+			if err != nil || !reflect.DeepEqual(got, ask) {
 				t.Fatal(got, err)
 			}
 			return tx.DeleteConversation("ask-test")
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+	})
+	t.Run("idempotent upgrade from legacy im_v2 tables", func(t *testing.T) {
+		ctx := t.Context()
+		// Drop the new columns & indexes if present, then verify Migrate re-adds them cleanly and idempotently.
+		for _, stmt := range []string{
+			"ALTER TABLE im_v2_conversations DROP INDEX uq_im_v2_company_dm_key",
+			"ALTER TABLE im_v2_conversations DROP INDEX idx_im_v2_company_discoverable",
+			"ALTER TABLE im_v2_conversations DROP COLUMN dm_key",
+			"ALTER TABLE im_v2_conversations DROP COLUMN discoverable",
+			"ALTER TABLE im_v2_personal DROP COLUMN done",
+		} {
+			if _, err := db.db.ExecContext(ctx, stmt); err != nil {
+				t.Fatalf("simulate legacy schema (%s): %v", stmt, err)
+			}
+		}
+		for range 2 {
+			if err := db.Migrate(ctx); err != nil {
+				t.Fatalf("upgrade Migrate failed: %v", err)
+			}
 		}
 	})
 }

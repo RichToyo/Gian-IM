@@ -6,6 +6,16 @@ import (
 	"time"
 )
 
+const HeaderAsBotID = "X-Gian-As-Bot-Id"
+
+// DMKey returns the canonical sorted pair key for a 1:1 DM.
+func DMKey(a, b string) string {
+	if a > b {
+		a, b = b, a
+	}
+	return a + ":" + b
+}
+
 type ActorKind string
 
 const (
@@ -36,14 +46,16 @@ type Actor struct {
 }
 
 type Conversation struct {
-	ID        string           `json:"id"`
-	CompanyID string           `json:"company_id"`
-	Kind      ConversationKind `json:"kind"`
-	Name      string           `json:"name"`
-	Topic     string           `json:"topic"`
-	Archived  bool             `json:"archived"`
-	CreatedAt time.Time        `json:"created_at"`
-	UpdatedAt time.Time        `json:"updated_at"`
+	ID           string           `json:"id"`
+	CompanyID    string           `json:"company_id"`
+	Kind         ConversationKind `json:"kind"`
+	Name         string           `json:"name"`
+	Topic        string           `json:"topic"`
+	DMKey        string           `json:"dm_key,omitempty"`
+	Discoverable bool             `json:"discoverable"`
+	Archived     bool             `json:"archived"`
+	CreatedAt    time.Time        `json:"created_at"`
+	UpdatedAt    time.Time        `json:"updated_at"`
 }
 
 type Member struct {
@@ -108,6 +120,7 @@ type SavedItem struct {
 	ConversationID string    `json:"conversation_id"`
 	MessageID      string    `json:"message_id"`
 	MemberID       string    `json:"member_id"`
+	Done           bool      `json:"done"`
 	CreatedAt      time.Time `json:"created_at"`
 }
 
@@ -126,15 +139,41 @@ type ThreadFollow struct {
 	Following      bool   `json:"following"`
 }
 
+const (
+	AskStatusPending   = "pending"
+	AskStatusAnswered  = "answered"
+	AskStatusAcked     = "acked"
+	AskStatusCancelled = "cancelled"
+	AskStatusExpired   = "expired"
+)
+
+type AskOption struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Style string `json:"style,omitempty"`
+}
+
 type Ask struct {
-	ID             string    `json:"id"`
-	ConversationID string    `json:"conversation_id"`
-	MessageID      string    `json:"message_id"`
-	RecipientID    string    `json:"recipient_id"`
-	Status         string    `json:"status"`
-	Prompt         string    `json:"prompt"`
-	Answer         string    `json:"answer"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID               string      `json:"id"`
+	ConversationID   string      `json:"conversation_id"`
+	MessageID        string      `json:"message_id,omitempty"`
+	SourceMemberID   string      `json:"source_member_id,omitempty"`
+	HostDeviceID     string      `json:"host_device_id,omitempty"`
+	RecipientID      string      `json:"recipient_id"`
+	Status           string      `json:"status"`
+	Prompt           string      `json:"prompt"`
+	Description      string      `json:"description,omitempty"`
+	Options          []AskOption `json:"options,omitempty"`
+	AllowText        bool        `json:"allow_text,omitempty"`
+	RequiredText     bool        `json:"required_text,omitempty"`
+	SelectedOptionID string      `json:"selected_option_id,omitempty"`
+	Answer           string      `json:"answer,omitempty"`
+	AnsweredBy       string      `json:"answered_by,omitempty"`
+	AnsweredAt       *time.Time  `json:"answered_at,omitempty"`
+	AckedAt          *time.Time  `json:"acked_at,omitempty"`
+	ExpiresAt        *time.Time  `json:"expires_at,omitempty"`
+	CreatedAt        time.Time   `json:"created_at"`
+	UpdatedAt        time.Time   `json:"updated_at,omitempty"`
 }
 
 type Event struct {

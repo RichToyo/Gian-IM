@@ -52,6 +52,14 @@ func TestSessionBridge(t *testing.T) {
 			t.Fatal(tc, err)
 		}
 	}
+	// Web session attempting X-Gian-As-Bot-Id must be rejected with Forbidden.
+	store.restricted = false
+	rBot := httptest.NewRequest("GET", "/v2/conversations", nil)
+	rBot.AddCookie(&http.Cookie{Name: webauth.CookieName, Value: "test"})
+	rBot.Header.Set(c.HeaderAsBotID, "bot_1")
+	if _, _, err := a.Authenticate(rBot); err == nil {
+		t.Fatal("expected forbidden on web session with X-Gian-As-Bot-Id")
+	}
 	mux := http.NewServeMux()
 	if err := Register(t.Context(), mux, nil, auth.NewVerifier(nil), web, false); err != nil {
 		t.Fatal(err)

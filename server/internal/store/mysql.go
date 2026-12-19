@@ -588,6 +588,39 @@ func (s *MySQLStore) GetMe(ctx context.Context, deviceID string) (*MeResult, err
 	}, nil
 }
 
+// ResolveCompanyID looks up web_identities.company_id for memberID, falling back
+// to the single web_companies row when exactly one company exists.
+func (s *MySQLStore) ResolveCompanyID(ctx context.Context, memberID string) (string, error) {
+	var companyID string
+	err := s.db.QueryRowContext(ctx, "SELECT company_id FROM web_identities WHERE member_id = ? LIMIT 1", memberID).Scan(&companyID)
+	if err == nil {
+		return companyID, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT id FROM web_companies ORDER BY id LIMIT 2")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return "", err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if len(ids) == 1 {
+		return ids[0], nil
+	}
+	return "", sql.ErrNoRows
+}
+
 func (s *MySQLStore) ListMembers(ctx context.Context, filter ListMembersFilter) ([]model.Member, error) {
 	var where []string
 	var args []any

@@ -13,7 +13,14 @@ func (s *Service) CreateConversation(ctx context.Context, x c.CreateConversation
 		if x.Kind != c.DM && x.Kind != c.Channel {
 			return fail(c.Invalid, "unknown conversation kind")
 		}
-		v = c.Conversation{ID: s.ids.NewID(m.now), CompanyID: x.CompanyID, Kind: x.Kind, Name: x.Name, Topic: x.Topic, CreatedAt: m.now, UpdatedAt: m.now}
+		if x.Kind == c.DM && x.Discoverable {
+			return fail(c.Invalid, "DM cannot be discoverable")
+		}
+		v = c.Conversation{
+			ID: s.ids.NewID(m.now), CompanyID: x.CompanyID, Kind: x.Kind,
+			Name: x.Name, Topic: x.Topic, Discoverable: x.Discoverable,
+			CreatedAt: m.now, UpdatedAt: m.now,
+		}
 		m.conv = v
 		m.resultID = v.ID
 		if err := m.InsertConversation(v); err != nil {
@@ -38,12 +45,112 @@ func (s *Service) CreateConversation(ctx context.Context, x c.CreateConversation
 	return v, nil
 }
 
+func (s *Service) GetOrCreateDM(ctx context.Context, x c.GetOrCreateDMCmd) (c.Conversation, error) {
+	var v c.Conversation
+	err := s.apply(ctx, x.Actor, x.CompanyID, x.OpID, x, func(m *mutation) error {
+		if blank(x.PeerMemberID) {
+			return fail(c.Invalid, "peer member ID required")
+		}
+		if x.PeerMemberID == x.Actor.ID {
+			return fail(c.Invalid, "cannot create DM with self")
+		}
+		dmKey := c.DMKey(x.Actor.ID, x.PeerMemberID)
+		existing, err := m.GetConversationByDMKey(ctx, x.CompanyID, dmKey)
+		if err == nil {
+			v = existing
+			m.conv = existing
+			m.resultID = existing.ID
+			return nil
+		}
+		if !absent(err) {
+			return err
+		}
+		peerKind := x.PeerKind
+		if peerKind == "" {
+			if !blank(x.PeerHostID) {
+				peerKind = c.Bot
+			} else {
+				peerKind = c.Human
+			}
+		}
+		if peerKind != c.Human && peerKind != c.Bot {
+			return fail(c.Invalid, "invalid peer actor kind")
+		}
+		peerActor := c.Actor{Kind: peerKind, ID: x.PeerMemberID, HostID: x.PeerHostID}
+		actorRole, peerRole := c.Owner, c.Participant
+		if x.Actor.Kind == c.Bot && peerKind == c.Human {
+			actorRole, peerRole = c.Participant, c.Owner
+		}
+		v = c.Conversation{
+			ID: s.ids.NewID(m.now), CompanyID: x.CompanyID, Kind: c.DM,
+			DMKey: dmKey, CreatedAt: m.now, UpdatedAt: m.now,
+		}
+		m.conv = v
+		m.resultID = v.ID
+		if err := m.InsertConversation(v); err != nil {
+			return err
+		}
+		actorMember := c.Member{Actor: x.Actor, Role: actorRole, HostID: x.Actor.HostID}
+		peerMember := c.Member{Actor: peerActor, Role: peerRole, HostID: peerActor.HostID}
+		if err := m.PutMember(v.ID, actorMember); err != nil {
+			return err
+		}
+		if err := m.PutMember(v.ID, peerMember); err != nil {
+			return err
+		}
+		if err := m.emit(c.ConversationCreated, v); err != nil {
+			return err
+		}
+		if err := m.emit(c.MemberUpdated, actorMember); err != nil {
+			return err
+		}
+		return m.emit(c.MemberUpdated, peerMember)
+	}, func(tx store.Tx, id string) error {
+		var err error
+		v, err = tx.GetConversation(ctx, id)
+		return err
+	})
+	if err != nil {
+		return c.Conversation{}, err
+	}
+	return v, nil
+}
+
+func (s *Service) JoinConversation(ctx context.Context, x c.JoinConversationCmd) error {
+	return s.apply(ctx, x.Actor, x.ConversationID, x.OpID, x, func(m *mutation) error {
+		if m.conv.Kind != c.Channel || !m.conv.Discoverable {
+			return fail(c.Forbidden, "channel is not discoverable")
+		}
+		if m.conv.Archived {
+			return fail(c.Conflict, "conversation archived")
+		}
+		old, err := m.GetMember(ctx, m.conv.ID, x.Actor.ID)
+		if err == nil {
+			if old.Actor.Kind != x.Actor.Kind {
+				return fail(c.Conflict, "actor kind cannot change")
+			}
+			return nil
+		}
+		if !absent(err) {
+			return err
+		}
+		member := c.Member{Actor: x.Actor, Role: c.Participant, HostID: x.Actor.HostID}
+		if err := m.PutMember(m.conv.ID, member); err != nil {
+			return err
+		}
+		return m.emit(c.MemberUpdated, member)
+	}, nil)
+}
+
 func (s *Service) UpdateConversation(ctx context.Context, x c.UpdateConversationCmd) error {
 	return s.apply(ctx, x.Actor, x.ConversationID, x.OpID, x, func(m *mutation) error {
 		if !m.admin() {
 			return fail(c.Forbidden, "admin required")
 		}
-		m.conv.Name, m.conv.Topic, m.conv.Archived, m.conv.UpdatedAt = x.Name, x.Topic, x.Archived, m.now
+		if m.conv.Kind == c.DM && x.Discoverable {
+			return fail(c.Invalid, "DM cannot be discoverable")
+		}
+		m.conv.Name, m.conv.Topic, m.conv.Discoverable, m.conv.Archived, m.conv.UpdatedAt = x.Name, x.Topic, x.Discoverable, x.Archived, m.now
 		if err := m.UpdateConversation(m.conv); err != nil {
 			return err
 		}

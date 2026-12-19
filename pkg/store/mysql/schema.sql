@@ -1,6 +1,10 @@
 CREATE TABLE IF NOT EXISTS im_v2_conversations (
- id VARBINARY(255) PRIMARY KEY, company VARBINARY(255) NOT NULL, data LONGBLOB NOT NULL,
- INDEX(company,id)
+ id VARBINARY(255) PRIMARY KEY, company VARBINARY(255) NOT NULL,
+ dm_key VARBINARY(512) NULL, discoverable BOOLEAN NOT NULL DEFAULT FALSE,
+ data LONGBLOB NOT NULL,
+ INDEX(company,id),
+ UNIQUE KEY uq_im_v2_company_dm_key (company,dm_key),
+ INDEX idx_im_v2_company_discoverable (company,discoverable)
 ) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS im_v2_members (
  conv VARBINARY(255) NOT NULL, id VARBINARY(255) NOT NULL, data LONGBLOB NOT NULL,
@@ -25,7 +29,8 @@ CREATE TABLE IF NOT EXISTS im_v2_cursors (
 ) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS im_v2_personal (
  conv VARBINARY(255) NOT NULL, member_id VARBINARY(255) NOT NULL,
- kind VARBINARY(16) NOT NULL, target VARBINARY(255) NOT NULL, data LONGBLOB NOT NULL,
+ kind VARBINARY(16) NOT NULL, target VARBINARY(255) NOT NULL,
+ done BOOLEAN NOT NULL DEFAULT FALSE, data LONGBLOB NOT NULL,
  PRIMARY KEY(conv,member_id,kind,target),
  FOREIGN KEY(conv,member_id) REFERENCES im_v2_members(conv,id) ON DELETE CASCADE
 ) ENGINE=InnoDB;

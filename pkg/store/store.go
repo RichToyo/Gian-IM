@@ -10,17 +10,22 @@ import (
 // the main timeline; a nonempty root selects that root and its direct replies.
 type Reader interface {
 	GetConversation(ctx context.Context, id string) (c.Conversation, error)
+	GetConversationByDMKey(ctx context.Context, companyID, dmKey string) (c.Conversation, error)
 	ListConversations(ctx context.Context, company string) ([]c.Conversation, error)
+	ListDiscoverableChannels(ctx context.Context, companyID, query string) ([]c.Conversation, error)
 	GetMember(ctx context.Context, id, member string) (c.Member, error)
 	ListMembers(ctx context.Context, id string) ([]c.Member, error)
 	GetMessage(ctx context.Context, id, message string) (c.Message, error)
 	ListMessages(ctx context.Context, id, root string) ([]c.Message, error)
+	SearchMessages(ctx context.Context, companyID, convID string, visibleActorIDs []string, query string, limit int) ([]c.Message, error)
 	ListPins(ctx context.Context, id string) ([]c.Pin, error)
 	ListSaved(ctx context.Context, id, member string) ([]c.SavedItem, error)
 	ListDrafts(ctx context.Context, id, member string) ([]c.Draft, error)
 	ListThreadFollows(ctx context.Context, id, member string) ([]c.ThreadFollow, error)
 	GetReadCursor(ctx context.Context, id, member string) (c.ReadCursor, error)
 	GetThreadReadCursor(ctx context.Context, id, member, root string) (c.ThreadReadCursor, error)
+	GetAsk(ctx context.Context, convID, askID string) (c.Ask, error)
+	ListPendingAsks(ctx context.Context, companyID, convID string, visibleActorIDs []string) ([]c.Ask, error)
 }
 
 type EventLog interface {
@@ -58,4 +63,5 @@ type Tx interface {
 	SetSaved(c.SavedItem, bool) error
 	SaveDraft(c.Draft) error
 	SetThreadFollow(c.ThreadFollow) error
+	PutAsk(c.Ask) error
 }

@@ -78,6 +78,22 @@ func (s *Service) SetSaved(ctx context.Context, x c.SetSavedCmd) error {
 	}, nil)
 }
 
+func (s *Service) SetSavedDone(ctx context.Context, x c.SetSavedDoneCmd) error {
+	return s.apply(ctx, x.Actor, x.ConversationID, x.OpID, x, func(m *mutation) error {
+		items, err := m.ListSaved(ctx, m.conv.ID, x.Actor.ID)
+		if err != nil {
+			return err
+		}
+		for _, item := range items {
+			if item.MessageID == x.MessageID {
+				item.Done = x.Done
+				return m.Tx.SetSaved(item, true)
+			}
+		}
+		return fail(c.NotFound, "saved item not found")
+	}, nil)
+}
+
 func (s *Service) SaveDraft(ctx context.Context, x c.SaveDraftCmd) error {
 	return s.apply(ctx, x.Actor, x.ConversationID, x.OpID, x, func(m *mutation) error {
 		if x.RootID != "" {

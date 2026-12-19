@@ -1,5 +1,5 @@
 CREATE TABLE IF NOT EXISTS conversations (
- id TEXT PRIMARY KEY, company TEXT NOT NULL, data BLOB NOT NULL
+ id TEXT PRIMARY KEY, company TEXT NOT NULL, dm_key TEXT, discoverable INTEGER NOT NULL DEFAULT 0, data BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS company_conversations ON conversations(company,id);
 CREATE TABLE IF NOT EXISTS members (
@@ -26,8 +26,12 @@ CREATE TABLE IF NOT EXISTS cursors (
 );
 CREATE TABLE IF NOT EXISTS personal (
  conv TEXT NOT NULL, member TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
- data BLOB NOT NULL, PRIMARY KEY(conv,member,kind,target),
+ done INTEGER NOT NULL DEFAULT 0, data BLOB NOT NULL, PRIMARY KEY(conv,member,kind,target),
  FOREIGN KEY(conv,member) REFERENCES members ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS asks (
+ conv TEXT NOT NULL REFERENCES conversations ON DELETE CASCADE,
+ id TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(conv,id)
 );
 CREATE TABLE IF NOT EXISTS receipts (
  key TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT NOT NULL

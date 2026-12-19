@@ -3,11 +3,11 @@ package sqlite
 import c "github.com/RichToyo/Gian-IM/pkg/contract"
 
 func (t *transaction) InsertConversation(v c.Conversation) error {
-	return t.write(v, "INSERT INTO conversations VALUES(?,?,?)", v.ID, v.CompanyID)
+	return t.write(v, "INSERT INTO conversations(id,company,dm_key,discoverable,data) VALUES(?,?,NULLIF(?,''),?,?)", v.ID, v.CompanyID, v.DMKey, v.Discoverable)
 }
 
 func (t *transaction) UpdateConversation(v c.Conversation) error {
-	return t.write(v, "UPDATE conversations SET data=?2 WHERE id=?1", v.ID)
+	return t.write(v, "UPDATE conversations SET dm_key=NULLIF(?2,''), discoverable=?3, data=?4 WHERE id=?1", v.ID, v.DMKey, v.Discoverable)
 }
 
 func (t *transaction) DeleteConversation(id string) error {
@@ -58,21 +58,25 @@ func (t *transaction) ThreadRoots(id string) ([]string, error) {
 	return ids, rows.Err()
 }
 
-func (t *transaction) personal(id, member, kind, target string, value any, on bool) error {
+func (t *transaction) personal(id, member, kind, target string, done bool, value any, on bool) error {
 	if !on {
 		return t.exec("DELETE FROM personal WHERE conv=? AND member=? AND kind=? AND target=?", id, member, kind, target)
 	}
-	return t.write(value, "INSERT INTO personal VALUES(?,?,?,?,?) ON CONFLICT(conv,member,kind,target) DO UPDATE SET data=excluded.data", id, member, kind, target)
+	return t.write(value, "INSERT INTO personal(conv,member,kind,target,done,data) VALUES(?,?,?,?,?,?) ON CONFLICT(conv,member,kind,target) DO UPDATE SET done=excluded.done, data=excluded.data", id, member, kind, target, done)
 }
 
 func (t *transaction) SetSaved(v c.SavedItem, on bool) error {
-	return t.personal(v.ConversationID, v.MemberID, "saved", v.MessageID, v, on)
+	return t.personal(v.ConversationID, v.MemberID, "saved", v.MessageID, v.Done, v, on)
 }
 
 func (t *transaction) SaveDraft(v c.Draft) error {
-	return t.personal(v.ConversationID, v.MemberID, "draft", v.RootID, v, v.Body != "")
+	return t.personal(v.ConversationID, v.MemberID, "draft", v.RootID, false, v, v.Body != "")
 }
 
 func (t *transaction) SetThreadFollow(v c.ThreadFollow) error {
-	return t.personal(v.ConversationID, v.MemberID, "follow", v.RootID, v, v.Following)
+	return t.personal(v.ConversationID, v.MemberID, "follow", v.RootID, false, v, v.Following)
+}
+
+func (t *transaction) PutAsk(v c.Ask) error {
+	return t.write(v, "INSERT INTO asks(conv,id,data) VALUES(?,?,?) ON CONFLICT(conv,id) DO UPDATE SET data=excluded.data", v.ConversationID, v.ID)
 }

@@ -27,7 +27,7 @@ func (s session) visible(ctx context.Context, e *c.Event) (bool, error) {
 			return false, err
 		}
 		for _, a := range v.Audience {
-			if a.ID == s.actor.ID && a.Kind == s.actor.Kind {
+			if s.hasVisibleActor(a) {
 				data, err := json.Marshal(v.Conversation)
 				e.Payload = data
 				return true, err
@@ -39,7 +39,7 @@ func (s session) visible(ctx context.Context, e *c.Event) (bool, error) {
 		if err := json.Unmarshal(e.Payload, &m); err != nil {
 			return false, err
 		}
-		if m.Actor.ID == s.actor.ID && m.Actor.Kind == s.actor.Kind {
+		if s.hasVisibleActor(m.Actor) {
 			return true, nil
 		}
 	case c.AskUpdated:
@@ -47,11 +47,11 @@ func (s session) visible(ctx context.Context, e *c.Event) (bool, error) {
 		if err := json.Unmarshal(e.Payload, &a); err != nil {
 			return false, err
 		}
-		if a.RecipientID != s.actor.ID {
+		if !s.hasVisibleActorID(a.RecipientID) && !s.hasVisibleActorID(a.SourceMemberID) {
 			return false, nil
 		}
 	}
-	return s.member(ctx, e.ConversationID)
+	return s.memberAny(ctx, e.ConversationID)
 }
 
 func (s session) events(ctx context.Context, after int64, limit int) ([]c.Event, error) {

@@ -44,12 +44,45 @@ func (r *Remote) GetConversation(ctx context.Context, id string) (c.Conversation
 	return v, err
 }
 
+func (r *Remote) GetConversationByDMKey(ctx context.Context, companyID, dmKey string) (c.Conversation, error) {
+	q := url.Values{"dm_key": {dmKey}}
+	if companyID != "" {
+		q.Set("company_id", companyID)
+	}
+	return read[c.Conversation](ctx, r, "conversation/dm", q)
+}
+
+func (r *Remote) ListDiscoverableChannels(ctx context.Context, companyID, query string) ([]c.Conversation, error) {
+	q := url.Values{}
+	if companyID != "" {
+		q.Set("company_id", companyID)
+	}
+	if query != "" {
+		q.Set("q", query)
+	}
+	return read[[]c.Conversation](ctx, r, "channels/discoverable", q)
+}
+
 func (r *Remote) GetMember(ctx context.Context, id, member string) (c.Member, error) {
 	return read[c.Member](ctx, r, "member", url.Values{"conversation_id": {id}, "member_id": {member}})
 }
 
 func (r *Remote) ListMessages(ctx context.Context, id, root string) ([]c.Message, error) {
 	return read[[]c.Message](ctx, r, "messages", url.Values{"conversation_id": {id}, "root_id": {root}})
+}
+
+func (r *Remote) SearchMessages(ctx context.Context, companyID, convID string, _ []string, query string, limit int) ([]c.Message, error) {
+	q := url.Values{"q": {query}}
+	if companyID != "" {
+		q.Set("company_id", companyID)
+	}
+	if convID != "" {
+		q.Set("conversation_id", convID)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	return read[[]c.Message](ctx, r, "messages/search", q)
 }
 
 func (r *Remote) GetMessage(ctx context.Context, id, message string) (c.Message, error) {
@@ -80,10 +113,38 @@ func (r *Remote) GetThreadReadCursor(ctx context.Context, id, member, root strin
 	return read[c.ThreadReadCursor](ctx, r, "threads/read", url.Values{"conversation_id": {id}, "member_id": {member}, "root_id": {root}})
 }
 
+func (r *Remote) GetAsk(ctx context.Context, convID, askID string) (c.Ask, error) {
+	return read[c.Ask](ctx, r, "ask", url.Values{"conversation_id": {convID}, "ask_id": {askID}})
+}
+
+func (r *Remote) ListPendingAsks(ctx context.Context, companyID, convID string, _ []string) ([]c.Ask, error) {
+	q := url.Values{}
+	if companyID != "" {
+		q.Set("company_id", companyID)
+	}
+	if convID != "" {
+		q.Set("conversation_id", convID)
+	}
+	return read[[]c.Ask](ctx, r, "asks/pending", q)
+}
+
 func (r *Remote) CreateConversation(ctx context.Context, cmd c.CreateConversationCmd) (c.Conversation, error) {
 	var v c.Conversation
 	err := r.mutate(ctx, "conversations/create", cmd, &v)
 	return v, err
+}
+
+func (r *Remote) GetOrCreateDM(ctx context.Context, cmd c.GetOrCreateDMCmd) (c.Conversation, error) {
+	var v c.Conversation
+	err := r.mutate(ctx, "conversations/dm", cmd, &v)
+	if err == nil && r.cfg.Queue != nil && v.ID != "" {
+		_, _ = r.ListMembers(ctx, v.ID)
+	}
+	return v, err
+}
+
+func (r *Remote) JoinConversation(ctx context.Context, cmd c.JoinConversationCmd) error {
+	return r.changeMembership(ctx, "conversations/join", cmd.ConversationID, cmd)
 }
 
 func (r *Remote) changeMembership(ctx context.Context, path, id string, cmd any) error {
@@ -148,6 +209,34 @@ func (r *Remote) SetSaved(ctx context.Context, cmd c.SetSavedCmd) error {
 	return r.mutate(ctx, "later/set", cmd, nil)
 }
 
+func (r *Remote) SetSavedDone(ctx context.Context, cmd c.SetSavedDoneCmd) error {
+	return r.mutate(ctx, "later/done", cmd, nil)
+}
+
 func (r *Remote) SaveDraft(ctx context.Context, cmd c.SaveDraftCmd) error {
 	return r.mutate(ctx, "drafts/save", cmd, nil)
+}
+
+func (r *Remote) PublishAsk(ctx context.Context, cmd c.PublishAskCmd) (c.Ask, error) {
+	var v c.Ask
+	err := r.mutate(ctx, "asks/publish", cmd, &v)
+	return v, err
+}
+
+func (r *Remote) AnswerAsk(ctx context.Context, cmd c.AnswerAskCmd) (c.Ask, error) {
+	var v c.Ask
+	err := r.mutate(ctx, "asks/answer", cmd, &v)
+	return v, err
+}
+
+func (r *Remote) AckAsk(ctx context.Context, cmd c.AckAskCmd) (c.Ask, error) {
+	var v c.Ask
+	err := r.mutate(ctx, "asks/ack", cmd, &v)
+	return v, err
+}
+
+func (r *Remote) CancelAsk(ctx context.Context, cmd c.CancelAskCmd) (c.Ask, error) {
+	var v c.Ask
+	err := r.mutate(ctx, "asks/cancel", cmd, &v)
+	return v, err
 }

@@ -15,11 +15,15 @@ func (t *transaction) update(v any, query string, args ...any) error {
 }
 
 func (t *transaction) InsertConversation(v c.Conversation) error {
-	return t.write(v, "INSERT INTO im_v2_conversations VALUES(?,?,?)", v.ID, v.CompanyID)
+	return t.write(v, "INSERT INTO im_v2_conversations(id,company,dm_key,discoverable,data) VALUES(?,?,NULLIF(?,''),?,?)", v.ID, v.CompanyID, v.DMKey, v.Discoverable)
 }
 
 func (t *transaction) UpdateConversation(v c.Conversation) error {
-	return t.update(v, "UPDATE im_v2_conversations SET data=? WHERE id=?", v.ID)
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return t.exec("UPDATE im_v2_conversations SET dm_key=NULLIF(?,''), discoverable=?, data=? WHERE id=?", v.DMKey, v.Discoverable, data, v.ID)
 }
 
 func (t *transaction) DeleteConversation(id string) error {
@@ -70,25 +74,25 @@ func (t *transaction) ThreadRoots(id string) ([]string, error) {
 	return ids, rows.Err()
 }
 
-func (t *transaction) personal(id, member, kind, target string, value any, on bool) error {
+func (t *transaction) personal(id, member, kind, target string, done bool, value any, on bool) error {
 	if !on {
 		return t.exec("DELETE FROM im_v2_personal WHERE conv=? AND member_id=? AND kind=? AND target=?", id, member, kind, target)
 	}
-	return t.write(value, "INSERT INTO im_v2_personal VALUES(?,?,?,?,?) ON DUPLICATE KEY UPDATE data=VALUES(data)", id, member, kind, target)
+	return t.write(value, "INSERT INTO im_v2_personal(conv,member_id,kind,target,done,data) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE done=VALUES(done), data=VALUES(data)", id, member, kind, target, done)
 }
 
 func (t *transaction) SetSaved(v c.SavedItem, on bool) error {
-	return t.personal(v.ConversationID, v.MemberID, "saved", v.MessageID, v, on)
+	return t.personal(v.ConversationID, v.MemberID, "saved", v.MessageID, v.Done, v, on)
 }
 
 func (t *transaction) SaveDraft(v c.Draft) error {
-	return t.personal(v.ConversationID, v.MemberID, "draft", v.RootID, v, v.Body != "")
+	return t.personal(v.ConversationID, v.MemberID, "draft", v.RootID, false, v, v.Body != "")
 }
 
 func (t *transaction) SetThreadFollow(v c.ThreadFollow) error {
-	return t.personal(v.ConversationID, v.MemberID, "follow", v.RootID, v, v.Following)
+	return t.personal(v.ConversationID, v.MemberID, "follow", v.RootID, false, v, v.Following)
 }
 
 func (t *transaction) PutAsk(v c.Ask) error {
-	return t.write(v, "INSERT INTO im_v2_asks VALUES(?,?,?) ON DUPLICATE KEY UPDATE data=VALUES(data)", v.ConversationID, v.ID)
+	return t.write(v, "INSERT INTO im_v2_asks(conv,id,data) VALUES(?,?,?) ON DUPLICATE KEY UPDATE data=VALUES(data)", v.ConversationID, v.ID)
 }

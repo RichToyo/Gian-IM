@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,18 +19,56 @@ type Authenticator interface {
 	Authenticate(*http.Request) (companyID string, actor c.Actor, err error)
 }
 
+type AuthContext struct {
+	CompanyID     string
+	Actor         c.Actor
+	VisibleActors []c.Actor
+}
+
+// MultiActorAuthenticator is optionally implemented by authenticators that
+// resolve a host's visible actors (human plus hosted active bots).
+type MultiActorAuthenticator interface {
+	AuthenticateMulti(*http.Request) (AuthContext, error)
+}
+
+// HostResolver resolves authoritative actor kind and bot host_device_id.
+type HostResolver interface {
+	ResolveActor(ctx context.Context, companyID, memberID string) (c.Actor, error)
+}
+
+// AttachmentStore persists and serves V2 conversation attachment blobs.
+type AttachmentStore interface {
+	Upload(ctx context.Context, companyID, conversationID, uploaderID, filename string, content io.Reader) (c.AttachmentRef, error)
+	Open(ctx context.Context, companyID, conversationID, attachmentID string) (c.AttachmentRef, io.ReadCloser, error)
+}
+
+type Options struct {
+	HostResolver HostResolver
+	Attachments  AttachmentStore
+}
+
 type handler struct {
 	service *core.Service
 	auth    Authenticator
+	opts    Options
 }
 
 type session struct {
 	*core.Service
-	company string
-	actor   c.Actor
+	company       string
+	actor         c.Actor
+	visibleActors []c.Actor
+	resolver      HostResolver
+	attachments   AttachmentStore
 }
 
-func New(service *core.Service, auth Authenticator) http.Handler { return &handler{service, auth} }
+func New(service *core.Service, auth Authenticator) http.Handler {
+	return NewWithOptions(service, auth, Options{})
+}
+
+func NewWithOptions(service *core.Service, auth Authenticator, opts Options) http.Handler {
+	return &handler{service: service, auth: auth, opts: opts}
+}
 
 var forbidden = &c.Error{Code: c.Forbidden, Message: "access denied"}
 var invalid = &c.Error{Code: c.Invalid, Message: "invalid request"}
@@ -55,10 +94,32 @@ func writeError(w http.ResponseWriter, err error) {
 	}{e, e.Retryable()})
 }
 
+func (h *handler) authenticate(r *http.Request) (AuthContext, error) {
+	if multi, ok := h.auth.(MultiActorAuthenticator); ok {
+		ac, err := multi.AuthenticateMulti(r)
+		if err != nil {
+			return AuthContext{}, err
+		}
+		if !slices.ContainsFunc(ac.VisibleActors, func(a c.Actor) bool { return a.ID == ac.Actor.ID && a.Kind == ac.Actor.Kind }) {
+			ac.VisibleActors = append([]c.Actor{ac.Actor}, ac.VisibleActors...)
+		}
+		return ac, nil
+	}
+	company, actor, err := h.auth.Authenticate(r)
+	if err != nil {
+		return AuthContext{}, err
+	}
+	return AuthContext{
+		CompanyID:     company,
+		Actor:         actor,
+		VisibleActors: []c.Actor{actor},
+	}, nil
+}
+
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	company, actor, err := h.auth.Authenticate(r)
-	if err != nil || strings.TrimSpace(company) == "" || strings.TrimSpace(actor.ID) == "" || (actor.Kind != c.Human && actor.Kind != c.Bot) {
+	ac, err := h.authenticate(r)
+	if err != nil || strings.TrimSpace(ac.CompanyID) == "" || strings.TrimSpace(ac.Actor.ID) == "" || (ac.Actor.Kind != c.Human && ac.Actor.Kind != c.Bot) {
 		var e *c.Error
 		if errors.As(err, &e) && (e.Retryable() || e.Code == c.Forbidden) {
 			writeError(w, e)
@@ -67,16 +128,31 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	s := session{h.service, company, actor}
-	if r.Method == "GET" && r.URL.Path == "/v2/ws" {
+	s := session{
+		Service:       h.service,
+		company:       ac.CompanyID,
+		actor:         ac.Actor,
+		visibleActors: ac.VisibleActors,
+		resolver:      h.opts.HostResolver,
+		attachments:   h.opts.Attachments,
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/v2/ws" {
 		s.stream(w, r)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/v2/attachments/upload" {
+		s.uploadAttachment(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/v2/attachments/download" {
+		s.downloadAttachment(w, r)
 		return
 	}
 	var result any
 	switch r.Method {
-	case "GET":
+	case http.MethodGet:
 		result, err = s.read(r)
-	case "POST":
+	case http.MethodPost:
 		var data []byte
 		data, err = io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
 		if err != nil {
@@ -95,16 +171,61 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(result)
 }
 
-func (s session) member(ctx context.Context, id string) (bool, error) {
-	m, err := s.GetMember(ctx, id, s.actor.ID)
+func (s session) memberActor(ctx context.Context, id string, actor c.Actor) (bool, error) {
+	m, err := s.GetMember(ctx, id, actor.ID)
 	var e *c.Error
 	if errors.As(err, &e) && e.Code == c.NotFound {
 		return false, nil
 	}
-	return m.Actor.Kind == s.actor.Kind, err
+	if err != nil {
+		return false, err
+	}
+	return m.Actor.Kind == actor.Kind, nil
 }
 
-func (s session) access(ctx context.Context, id string) (c.Conversation, error) {
+func (s session) memberAny(ctx context.Context, id string) (bool, error) {
+	for _, a := range s.visibleActors {
+		ok, err := s.memberActor(ctx, id, a)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s session) memberStrict(ctx context.Context, id string) (bool, error) {
+	return s.memberActor(ctx, id, s.actor)
+}
+
+func (s session) visibleActorIDs() []string {
+	ids := make([]string, 0, len(s.visibleActors))
+	for _, a := range s.visibleActors {
+		if a.ID != "" && !slices.Contains(ids, a.ID) {
+			ids = append(ids, a.ID)
+		}
+	}
+	return ids
+}
+
+func (s session) hasVisibleActor(a c.Actor) bool {
+	return slices.ContainsFunc(s.visibleActors, func(v c.Actor) bool {
+		return v.ID == a.ID && v.Kind == a.Kind
+	})
+}
+
+func (s session) hasVisibleActorID(id string) bool {
+	if id == "" {
+		return false
+	}
+	return slices.ContainsFunc(s.visibleActors, func(v c.Actor) bool {
+		return v.ID == id
+	})
+}
+
+func (s session) accessRead(ctx context.Context, id string) (c.Conversation, error) {
 	v, err := s.GetConversation(ctx, id)
 	if err != nil {
 		return v, err
@@ -112,7 +233,7 @@ func (s session) access(ctx context.Context, id string) (c.Conversation, error) 
 	if v.CompanyID != s.company {
 		return v, missing
 	}
-	ok, err := s.member(ctx, id)
+	ok, err := s.memberAny(ctx, id)
 	if err != nil {
 		return v, err
 	}
@@ -120,6 +241,43 @@ func (s session) access(ctx context.Context, id string) (c.Conversation, error) 
 		return v, forbidden
 	}
 	return v, nil
+}
+
+func (s session) accessWrite(ctx context.Context, id string) (c.Conversation, error) {
+	v, err := s.GetConversation(ctx, id)
+	if err != nil {
+		return v, err
+	}
+	if v.CompanyID != s.company {
+		return v, missing
+	}
+	ok, err := s.memberStrict(ctx, id)
+	if err != nil {
+		return v, err
+	}
+	if !ok {
+		return v, forbidden
+	}
+	return v, nil
+}
+
+func (s session) stampMemberRead(ctx context.Context, m c.Member) (c.Member, error) {
+	if s.resolver == nil || m.Actor.Kind != c.Bot {
+		return m, nil
+	}
+	resolved, err := s.resolver.ResolveActor(ctx, s.company, m.Actor.ID)
+	if err != nil {
+		var e *c.Error
+		if errors.As(err, &e) && e.Code == c.NotFound {
+			m.HostID = ""
+			m.Actor.HostID = ""
+			return m, nil
+		}
+		return m, err
+	}
+	m.HostID = resolved.HostID
+	m.Actor.HostID = resolved.HostID
+	return m, nil
 }
 
 func (s session) read(r *http.Request) (any, error) {
@@ -136,7 +294,7 @@ func (s session) read(r *http.Request) (any, error) {
 		}
 		out := []c.Conversation{}
 		for _, v := range all {
-			ok, err := s.member(ctx, v.ID)
+			ok, err := s.memberAny(ctx, v.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -145,6 +303,25 @@ func (s session) read(r *http.Request) (any, error) {
 			}
 		}
 		return out, nil
+	case "/v2/channels/discoverable":
+		return s.ListDiscoverableChannels(ctx, s.company, q.Get("q"))
+	case "/v2/conversation/dm":
+		dmKey := strings.TrimSpace(q.Get("dm_key"))
+		if dmKey == "" {
+			return nil, invalid
+		}
+		v, err := s.GetConversationByDMKey(ctx, s.company, dmKey)
+		if err != nil {
+			return nil, err
+		}
+		ok, err := s.memberAny(ctx, v.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, forbidden
+		}
+		return v, nil
 	case "/v2/events/latest":
 		return s.LatestSeq(ctx, s.company)
 	case "/v2/events":
@@ -157,12 +334,36 @@ func (s session) read(r *http.Request) (any, error) {
 			return nil, invalid
 		}
 		return s.events(ctx, after, limit)
+	case "/v2/messages/search":
+		convID := q.Get("conversation_id")
+		if convID != "" {
+			if _, err := s.accessRead(ctx, convID); err != nil {
+				return nil, err
+			}
+		}
+		limit := 50
+		if raw := q.Get("limit"); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n <= 0 || n > 1000 {
+				return nil, invalid
+			}
+			limit = n
+		}
+		return s.SearchMessages(ctx, s.company, convID, s.visibleActorIDs(), q.Get("q"), limit)
+	case "/v2/asks/pending":
+		convID := q.Get("conversation_id")
+		if convID != "" {
+			if _, err := s.accessRead(ctx, convID); err != nil {
+				return nil, err
+			}
+		}
+		return s.ListPendingAsks(ctx, s.company, convID, s.visibleActorIDs())
 	}
 	id := q.Get("conversation_id")
 	if id == "" {
 		return nil, missing
 	}
-	v, err := s.access(ctx, id)
+	v, err := s.accessRead(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -171,9 +372,23 @@ func (s session) read(r *http.Request) (any, error) {
 	case "/v2/conversation":
 		return v, nil
 	case "/v2/members":
-		return s.ListMembers(ctx, id)
+		list, err := s.ListMembers(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		for i := range list {
+			list[i], err = s.stampMemberRead(ctx, list[i])
+			if err != nil {
+				return nil, err
+			}
+		}
+		return list, nil
 	case "/v2/member":
-		return s.GetMember(ctx, id, member)
+		m, err := s.GetMember(ctx, id, member)
+		if err != nil {
+			return nil, err
+		}
+		return s.stampMemberRead(ctx, m)
 	case "/v2/messages":
 		return s.ListMessages(ctx, id, root)
 	case "/v2/message":
@@ -184,9 +399,21 @@ func (s session) read(r *http.Request) (any, error) {
 		return s.GetReadCursor(ctx, id, member)
 	case "/v2/threads/read":
 		return s.GetThreadReadCursor(ctx, id, member, root)
+	case "/v2/ask":
+		ask, err := s.GetAsk(ctx, id, q.Get("ask_id"))
+		if err != nil {
+			return nil, err
+		}
+		if !s.hasVisibleActorID(ask.RecipientID) && !s.hasVisibleActorID(ask.SourceMemberID) {
+			return nil, forbidden
+		}
+		return ask, nil
 	}
 	if member != s.actor.ID {
 		return nil, forbidden
+	}
+	if _, err := s.accessWrite(ctx, id); err != nil {
+		return nil, err
 	}
 	switch r.URL.Path {
 	case "/v2/later":
@@ -199,16 +426,23 @@ func (s session) read(r *http.Request) (any, error) {
 	return nil, missing
 }
 
+func (s session) checkActor(actor *c.Actor) error {
+	if actor.ID != "" && (actor.ID != s.actor.ID || (actor.Kind != "" && actor.Kind != s.actor.Kind)) {
+		return forbidden
+	}
+	*actor = s.actor
+	return nil
+}
+
 // Decode and authorize the exact command that will reach core.
 func (s session) command(ctx context.Context, data []byte, cmd any, actor *c.Actor, id *string) error {
 	if json.Unmarshal(data, cmd) != nil || strings.TrimSpace(*id) == "" {
 		return invalid
 	}
-	if _, send := cmd.(*c.SendMessageCmd); send && actor.ID != "" && (actor.ID != s.actor.ID || actor.Kind != s.actor.Kind) {
-		return forbidden
+	if err := s.checkActor(actor); err != nil {
+		return err
 	}
-	*actor = s.actor
-	_, err := s.access(ctx, *id)
+	_, err := s.accessWrite(ctx, *id)
 	return err
 }
 
@@ -219,9 +453,45 @@ func (s session) write(ctx context.Context, path string, data []byte) (any, erro
 		if json.Unmarshal(data, &cmd) != nil {
 			return nil, invalid
 		}
-		cmd.Actor = s.actor
+		if err := s.checkActor(&cmd.Actor); err != nil {
+			return nil, err
+		}
 		cmd.CompanyID = s.company
 		return s.CreateConversation(ctx, cmd)
+	case "/v2/conversations/dm":
+		var cmd c.GetOrCreateDMCmd
+		if json.Unmarshal(data, &cmd) != nil {
+			return nil, invalid
+		}
+		if err := s.checkActor(&cmd.Actor); err != nil {
+			return nil, err
+		}
+		cmd.CompanyID = s.company
+		if s.resolver != nil && strings.TrimSpace(cmd.PeerMemberID) != "" {
+			resolved, err := s.resolver.ResolveActor(ctx, s.company, cmd.PeerMemberID)
+			if err != nil {
+				return nil, err
+			}
+			cmd.PeerKind = resolved.Kind
+			cmd.PeerHostID = resolved.HostID
+		}
+		return s.GetOrCreateDM(ctx, cmd)
+	case "/v2/conversations/join":
+		var cmd c.JoinConversationCmd
+		if json.Unmarshal(data, &cmd) != nil || strings.TrimSpace(cmd.ConversationID) == "" {
+			return nil, invalid
+		}
+		if err := s.checkActor(&cmd.Actor); err != nil {
+			return nil, err
+		}
+		v, err := s.GetConversation(ctx, cmd.ConversationID)
+		if err != nil {
+			return nil, err
+		}
+		if v.CompanyID != s.company {
+			return nil, missing
+		}
+		return nil, s.JoinConversation(ctx, cmd)
 	case "/v2/conversations/update":
 		var cmd c.UpdateConversationCmd
 		if err := s.command(ctx, data, &cmd, &cmd.Actor, &cmd.ConversationID); err != nil {
@@ -238,6 +508,18 @@ func (s session) write(ctx context.Context, path string, data []byte) (any, erro
 		var cmd c.UpsertMemberCmd
 		if err := s.command(ctx, data, &cmd, &cmd.Actor, &cmd.ConversationID); err != nil {
 			return nil, err
+		}
+		if s.resolver != nil && strings.TrimSpace(cmd.Member.Actor.ID) != "" {
+			resolved, err := s.resolver.ResolveActor(ctx, s.company, cmd.Member.Actor.ID)
+			if err != nil {
+				return nil, err
+			}
+			if cmd.Member.Actor.Kind != "" && cmd.Member.Actor.Kind != resolved.Kind {
+				return nil, &c.Error{Code: c.Conflict, Message: "member actor kind mismatch"}
+			}
+			cmd.Member.Actor.Kind = resolved.Kind
+			cmd.Member.HostID = resolved.HostID
+			cmd.Member.Actor.HostID = resolved.HostID
 		}
 		return nil, s.UpsertMember(ctx, cmd)
 	case "/v2/members/remove":
@@ -306,12 +588,130 @@ func (s session) write(ctx context.Context, path string, data []byte) (any, erro
 			return nil, err
 		}
 		return nil, s.SetSaved(ctx, cmd)
+	case "/v2/later/done":
+		var cmd c.SetSavedDoneCmd
+		if err := s.command(ctx, data, &cmd, &cmd.Actor, &cmd.ConversationID); err != nil {
+			return nil, err
+		}
+		return nil, s.SetSavedDone(ctx, cmd)
 	case "/v2/drafts/save":
 		var cmd c.SaveDraftCmd
 		if err := s.command(ctx, data, &cmd, &cmd.Actor, &cmd.ConversationID); err != nil {
 			return nil, err
 		}
 		return nil, s.SaveDraft(ctx, cmd)
+	case "/v2/asks/publish":
+		var cmd c.PublishAskCmd
+		if err := s.command(ctx, data, &cmd, &cmd.Actor, &cmd.ConversationID); err != nil {
+			return nil, err
+		}
+		return s.PublishAsk(ctx, cmd)
+	case "/v2/asks/answer":
+		var cmd c.AnswerAskCmd
+		if err := s.command(ctx, data, &cmd, &cmd.Actor, &cmd.ConversationID); err != nil {
+			return nil, err
+		}
+		return s.AnswerAsk(ctx, cmd)
+	case "/v2/asks/ack":
+		var cmd c.AckAskCmd
+		if err := s.command(ctx, data, &cmd, &cmd.Actor, &cmd.ConversationID); err != nil {
+			return nil, err
+		}
+		return s.AckAsk(ctx, cmd)
+	case "/v2/asks/cancel":
+		var cmd c.CancelAskCmd
+		if err := s.command(ctx, data, &cmd, &cmd.Actor, &cmd.ConversationID); err != nil {
+			return nil, err
+		}
+		return s.CancelAsk(ctx, cmd)
 	}
 	return nil, missing
+}
+
+func (s session) uploadAttachment(w http.ResponseWriter, r *http.Request) {
+	if s.attachments == nil {
+		writeError(w, &c.Error{Code: c.Unavailable, Message: "attachments not configured"})
+		return
+	}
+	convID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
+	if convID == "" {
+		writeError(w, invalid)
+		return
+	}
+	if _, err := s.accessRead(r.Context(), convID); err != nil {
+		writeError(w, err)
+		return
+	}
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, invalid)
+		return
+	}
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			writeError(w, &c.Error{Code: c.Invalid, Message: "file part required"})
+			return
+		}
+		if err != nil {
+			writeError(w, invalid)
+			return
+		}
+		if part.FormName() != "file" {
+			_ = part.Close()
+			continue
+		}
+		ref, err := s.attachments.Upload(r.Context(), s.company, convID, s.actor.ID, part.FileName(), part)
+		_ = part.Close()
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(ref)
+		return
+	}
+}
+
+func (s session) downloadAttachment(w http.ResponseWriter, r *http.Request) {
+	if s.attachments == nil {
+		writeError(w, &c.Error{Code: c.Unavailable, Message: "attachments not configured"})
+		return
+	}
+	q := r.URL.Query()
+	convID := strings.TrimSpace(q.Get("conversation_id"))
+	attachmentID := strings.TrimSpace(q.Get("attachment_id"))
+	if convID == "" || attachmentID == "" {
+		writeError(w, invalid)
+		return
+	}
+	if _, err := s.accessRead(r.Context(), convID); err != nil {
+		writeError(w, err)
+		return
+	}
+	ref, rc, err := s.attachments.Open(r.Context(), s.company, convID, attachmentID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	defer rc.Close()
+	ct := ref.ContentType
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	disposition := "attachment"
+	switch ct {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		disposition = "inline"
+	}
+	if ref.Name != "" {
+		escaped := strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "\r", "", "\n", "").Replace(ref.Name)
+		w.Header().Set("Content-Disposition", disposition+"; filename=\""+escaped+"\"")
+	}
+	if ref.Size > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(ref.Size, 10))
+	}
+	_, _ = io.Copy(w, rc)
 }

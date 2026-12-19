@@ -1,8 +1,10 @@
 package sdk_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"testing"
 	"time"
 
@@ -95,5 +97,32 @@ func TestRemoteRequiresConfiguration(t *testing.T) {
 	client, err := sdk.NewRemote(sdk.RemoteConfig{})
 	if client != nil || err == nil {
 		t.Fatal(client, err)
+	}
+}
+
+func TestLocalAttachments(t *testing.T) {
+	db, err := sqlite.Open(":memory:")
+	check(t, err)
+	defer db.Close()
+	client := sdk.NewLocal(core.New(db, nil, nil), sdk.LocalOptions{
+		CompanyID:     "co",
+		LocalHostID:   "here",
+		AttachmentDir: t.TempDir(),
+	})
+	v, err := client.CreateConversation(t.Context(), c.CreateConversationCmd{Actor: owner, CompanyID: "co", Kind: c.Channel, OpID: "c1"})
+	check(t, err)
+	payload := []byte("hello local attachment")
+	ref, err := client.UploadAttachment(t.Context(), v.ID, "note.txt", bytes.NewReader(payload))
+	check(t, err)
+	if ref.ID == "" || ref.Name != "note.txt" || ref.Size != int64(len(payload)) {
+		t.Fatalf("unexpected ref: %+v", ref)
+	}
+	gotRef, rc, err := client.DownloadAttachment(t.Context(), v.ID, ref.ID)
+	check(t, err)
+	defer rc.Close()
+	gotBytes, err := io.ReadAll(rc)
+	check(t, err)
+	if gotRef.Name != "note.txt" || !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("downloaded mismatch: ref=%+v body=%q", gotRef, gotBytes)
 	}
 }

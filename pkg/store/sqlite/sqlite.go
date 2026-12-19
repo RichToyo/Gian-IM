@@ -51,7 +51,62 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err = migrateSQLite(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Store{reader{db}, db}, nil
+}
+
+func migrateSQLite(db *sql.DB) error {
+	for _, col := range []struct {
+		table, name, ddl string
+	}{
+		{"conversations", "dm_key", "ALTER TABLE conversations ADD COLUMN dm_key TEXT"},
+		{"conversations", "discoverable", "ALTER TABLE conversations ADD COLUMN discoverable INTEGER NOT NULL DEFAULT 0"},
+		{"personal", "done", "ALTER TABLE personal ADD COLUMN done INTEGER NOT NULL DEFAULT 0"},
+	} {
+		has, err := hasSQLiteColumn(db, col.table, col.name)
+		if err != nil {
+			return err
+		}
+		if !has {
+			if _, err := db.Exec(col.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	for _, idx := range []string{
+		"CREATE UNIQUE INDEX IF NOT EXISTS company_dm_key ON conversations(company, dm_key) WHERE dm_key IS NOT NULL",
+		"CREATE INDEX IF NOT EXISTS company_discoverable ON conversations(company, discoverable)",
+	} {
+		if _, err := db.Exec(idx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func hasSQLiteColumn(db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func (s *Store) Close() error { return s.db.Close() }

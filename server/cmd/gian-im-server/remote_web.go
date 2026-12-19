@@ -42,11 +42,6 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 		return fmt.Errorf("initialize web auth: %w", err)
 	}
 	webHandler := webauth.NewHandler(webService)
-	if os.Getenv("GIAN_IM_V2_ENABLED") == "true" {
-		if err := v2bridge.Register(context.Background(), mux, conn, verifier, webHandler, cfg.AutoMigrate); err != nil {
-			return fmt.Errorf("initialize V2: %w", err)
-		}
-	}
 	var (
 		publishEvent      func(context.Context, model.Event)
 		isDeviceConnected func(string) bool
@@ -58,6 +53,29 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 	}
 	adminBackend := webadmin.NewSQLBackend(conn)
 	adminBackend.IsDeviceConnected = isDeviceConnected
+	if os.Getenv("GIAN_IM_V2_ENABLED") == "true" {
+		if err := v2bridge.RegisterWithOptions(context.Background(), mux, conn, verifier, webHandler, v2bridge.Options{
+			Migrate:        cfg.AutoMigrate,
+			AttachmentRoot: cfg.AttachmentRoot,
+			MaxAttachmentBytes: func(ctx context.Context, companyID string) int64 {
+				if companyID == "" {
+					return 25 * 1024 * 1024
+				}
+				settings, err := adminBackend.GetSettings(ctx, companyID)
+				if err != nil || settings.MaxAttachmentBytes <= 0 {
+					return 25 * 1024 * 1024
+				}
+				return settings.MaxAttachmentBytes
+			},
+		}); err != nil {
+			return fmt.Errorf("initialize V2: %w", err)
+		}
+	}
+	if apiSrv != nil {
+		apiSrv.SetCompanyResolver(func(ctx context.Context, memberID string) (string, error) {
+			return v2bridge.ResolveCompanyID(ctx, conn, memberID)
+		})
+	}
 	webStore.SetAdminInviteConsumer(func(ctx context.Context, codeHash string, now time.Time) (string, string, error) {
 		var companyID string
 		err := conn.QueryRowContext(ctx, "SELECT company_id FROM admin_invites WHERE code_hash=? AND purpose=?", codeHash, webadmin.PurposeWebRegister).Scan(&companyID)
