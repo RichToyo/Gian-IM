@@ -35,6 +35,8 @@ func (m *mutation) root(ctx context.Context, id string) error {
 
 func (s *Service) SendMessage(ctx context.Context, x c.SendMessageCmd) (c.Message, error) {
 	var v c.Message
+	var conv c.Conversation
+	created := false
 	err := s.apply(ctx, x.Actor, x.ConversationID, x.ClientMsgID, x, func(m *mutation) error {
 		if m.conv.Archived {
 			return fail(c.Conflict, "conversation archived")
@@ -65,6 +67,8 @@ func (s *Service) SendMessage(ctx context.Context, x c.SendMessageCmd) (c.Messag
 		if err := m.InsertMessage(v); err != nil {
 			return err
 		}
+		conv = m.conv
+		created = true
 		return m.appendEvent(seq, c.MessageCreated, v)
 	}, func(tx store.Tx, id string) error {
 		var err error
@@ -73,6 +77,9 @@ func (s *Service) SendMessage(ctx context.Context, x c.SendMessageCmd) (c.Messag
 	})
 	if err != nil {
 		return c.Message{}, err
+	}
+	if created {
+		s.notifyMessageCreated(conv, v)
 	}
 	return v, nil
 }

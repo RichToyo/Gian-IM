@@ -80,8 +80,8 @@ func TestMigrationsHaveNoDuplicateTablesOrColumns(t *testing.T) {
 		}
 	}
 	sort.Strings(names)
-	if len(names) != 12 {
-		t.Fatalf("found %d migrations, want 12", len(names))
+	if len(names) != 13 {
+		t.Fatalf("found %d migrations, want 13", len(names))
 	}
 
 	tables := map[string]string{}

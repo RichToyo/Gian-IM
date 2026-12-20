@@ -31,6 +31,7 @@ type MemoryStore struct {
 	msgIdemp    map[string]string           // convID|senderID|clientMsgID -> msgID
 	readCursors map[string]model.ReadCursor // convID|memberID -> cursor
 	idempKeys   map[string]IdempotencyRecord
+	pushTokens  map[string]model.DevicePushToken // deviceID|env -> token
 	events      []model.Event
 	nextSeq     uint64
 }
@@ -51,6 +52,7 @@ func NewMemoryStore() *MemoryStore {
 		msgIdemp:    make(map[string]string),
 		readCursors: make(map[string]model.ReadCursor),
 		idempKeys:   make(map[string]IdempotencyRecord),
+		pushTokens:  make(map[string]model.DevicePushToken),
 	}
 }
 
@@ -323,6 +325,11 @@ func (s *MemoryStore) RevokeDevice(ctx context.Context, deviceID string) (*model
 		d.RevokedAt = &now
 		s.devices[deviceID] = d
 	}
+	for k, tok := range s.pushTokens {
+		if tok.DeviceID == deviceID {
+			delete(s.pushTokens, k)
+		}
+	}
 	return cloneDevice(d), nil
 }
 
@@ -364,6 +371,11 @@ func (s *MemoryStore) OffboardMember(ctx context.Context, memberID string) (*Off
 			}
 		}
 		sort.Strings(res.RevokedDeviceIDs)
+		for k, tok := range s.pushTokens {
+			if tok.MemberID == memberID {
+				delete(s.pushTokens, k)
+			}
+		}
 
 		var botIDs []string
 		for idKey, b := range s.members {
@@ -1481,4 +1493,96 @@ func cloneReadCursor(rc model.ReadCursor) *model.ReadCursor {
 	c := rc
 	c.LastReadMessageID = copyStrPtr(rc.LastReadMessageID)
 	return &c
+}
+
+func pushTokenKey(deviceID, env string) string {
+	return deviceID + "|" + env
+}
+
+func (s *MemoryStore) UpsertDevicePushToken(_ context.Context, tok model.DevicePushToken) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tok.Environment == "" {
+		tok.Environment = "production"
+	}
+	if tok.Platform == "" {
+		tok.Platform = "ios"
+	}
+	if tok.UpdatedAt.Time.IsZero() {
+		tok.UpdatedAt = model.Now()
+	}
+	s.pushTokens[pushTokenKey(tok.DeviceID, tok.Environment)] = tok
+	return nil
+}
+
+func (s *MemoryStore) DeleteDevicePushTokens(_ context.Context, deviceID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, tok := range s.pushTokens {
+		if tok.DeviceID == deviceID {
+			delete(s.pushTokens, k)
+		}
+	}
+	return nil
+}
+
+func (s *MemoryStore) DeleteDevicePushTokenByValue(_ context.Context, token string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, tok := range s.pushTokens {
+		if tok.Token == token {
+			delete(s.pushTokens, k)
+		}
+	}
+	return nil
+}
+
+func (s *MemoryStore) ListActivePushTokensByMember(_ context.Context, memberID string) ([]model.DevicePushToken, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := []model.DevicePushToken{}
+	for _, tok := range s.pushTokens {
+		if tok.MemberID != memberID {
+			continue
+		}
+		if dev, ok := s.devices[tok.DeviceID]; !ok || dev.Status != model.DeviceStatusActive {
+			continue
+		}
+		out = append(out, tok)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Time.Equal(out[j].UpdatedAt.Time) {
+			return out[i].UpdatedAt.Time.After(out[j].UpdatedAt.Time)
+		}
+		if out[i].DeviceID != out[j].DeviceID {
+			return out[i].DeviceID < out[j].DeviceID
+		}
+		return out[i].Environment < out[j].Environment
+	})
+	return out, nil
+}
+
+func (s *MemoryStore) ListActivePushTokens(_ context.Context, deviceID string) ([]model.DevicePushToken, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := []model.DevicePushToken{}
+	for _, tok := range s.pushTokens {
+		if deviceID != "" && tok.DeviceID != deviceID {
+			continue
+		}
+		if dev, ok := s.devices[tok.DeviceID]; !ok || dev.Status != model.DeviceStatusActive {
+			continue
+		}
+		out = append(out, tok)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Time.Equal(out[j].UpdatedAt.Time) {
+			return out[i].UpdatedAt.Time.After(out[j].UpdatedAt.Time)
+		}
+		if out[i].DeviceID != out[j].DeviceID {
+			return out[i].DeviceID < out[j].DeviceID
+		}
+		return out[i].Environment < out[j].Environment
+	})
+	return out, nil
 }

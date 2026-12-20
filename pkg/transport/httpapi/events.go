@@ -96,12 +96,28 @@ func (s session) stream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	var workingCh <-chan WorkingEvent
+	if s.working != nil {
+		var unsubWorking func()
+		workingCh, unsubWorking = s.working.Subscribe(s.company)
+		defer unsubWorking()
+	}
 	up := websocket.Upgrader{Error: func(w http.ResponseWriter, _ *http.Request, _ int, _ error) { writeError(w, invalid) }}
 	conn, err := up.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer conn.Close()
+	if s.onWSConnect != nil {
+		memberID := s.memberID
+		if memberID == "" {
+			memberID = s.actor.ID
+		}
+		disconnect := s.onWSConnect(s.deviceID, memberID, s.platform)
+		if disconnect != nil {
+			defer disconnect()
+		}
+	}
 	conn.SetReadLimit(1024)
 	conn.SetReadDeadline(time.Now().Add(time.Minute))
 	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(time.Minute)) })
@@ -136,6 +152,21 @@ func (s session) stream(w http.ResponseWriter, r *http.Request) {
 			}
 			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if conn.WriteJSON(e) != nil {
+				return
+			}
+		case we, ok := <-workingCh:
+			if !ok {
+				return
+			}
+			visible, err := s.memberAny(ctx, we.ConversationID)
+			if err != nil {
+				return
+			}
+			if !visible {
+				continue
+			}
+			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if conn.WriteJSON(we) != nil {
 				return
 			}
 		}

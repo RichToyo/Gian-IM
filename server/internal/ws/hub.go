@@ -126,14 +126,23 @@ type wakeSubscriber struct {
 	once     sync.Once
 }
 
+type externalConn struct {
+	deviceID string
+	memberID string
+	platform model.DevicePlatform
+	once     sync.Once
+}
+
 type Hub struct {
 	store             store.Store
 	heartbeatInterval time.Duration
 	upgrader          websocket.Upgrader
 
-	mu      sync.RWMutex
-	clients map[string]map[*client]struct{}         // deviceID -> active connections
-	wakers  map[string]map[*wakeSubscriber]struct{} // deviceID -> active wake subscribers
+	mu           sync.RWMutex
+	clients      map[string]map[*client]struct{}         // deviceID -> active connections
+	wakers       map[string]map[*wakeSubscriber]struct{} // deviceID -> active wake subscribers
+	external     map[string]map[*externalConn]struct{}   // deviceID -> active V2/external connections
+	memberCounts map[string]int                          // memberID -> total active connection count
 }
 
 func NewHub(s store.Store, heartbeatInterval time.Duration) *Hub {
@@ -148,8 +157,10 @@ func NewHub(s store.Store, heartbeatInterval time.Duration) *Hub {
 			WriteBufferSize: 4096,
 			CheckOrigin:     func(r *http.Request) bool { return true },
 		},
-		clients: make(map[string]map[*client]struct{}),
-		wakers:  make(map[string]map[*wakeSubscriber]struct{}),
+		clients:      make(map[string]map[*client]struct{}),
+		wakers:       make(map[string]map[*wakeSubscriber]struct{}),
+		external:     make(map[string]map[*externalConn]struct{}),
+		memberCounts: make(map[string]int),
 	}
 }
 
@@ -169,6 +180,9 @@ func (h *Hub) SubscribeWake(deviceID, memberID string) (<-chan struct{}, func())
 		h.wakers[deviceID] = set
 	}
 	set[sub] = struct{}{}
+	if memberID != "" {
+		h.memberCounts[memberID]++
+	}
 	h.mu.Unlock()
 
 	unsubscribe := func() {
@@ -180,10 +194,66 @@ func (h *Hub) SubscribeWake(deviceID, memberID string) (<-chan struct{}, func())
 					delete(h.wakers, deviceID)
 				}
 			}
+			if memberID != "" {
+				if n := h.memberCounts[memberID] - 1; n <= 0 {
+					delete(h.memberCounts, memberID)
+				} else {
+					h.memberCounts[memberID] = n
+				}
+			}
 			h.mu.Unlock()
 		})
 	}
 	return sub.ch, unsubscribe
+}
+
+// TrackConnection tracks an active external connection (such as a V2 WebSocket)
+// for O(1) online presence lookups and connection stats. Call the returned
+// function when the connection closes.
+func (h *Hub) TrackConnection(deviceID, memberID string, platform model.DevicePlatform) func() {
+	if h == nil || (deviceID == "" && memberID == "") {
+		return func() {}
+	}
+	conn := &externalConn{
+		deviceID: deviceID,
+		memberID: memberID,
+		platform: platform,
+	}
+	h.mu.Lock()
+	if deviceID != "" {
+		set := h.external[deviceID]
+		if set == nil {
+			set = make(map[*externalConn]struct{})
+			h.external[deviceID] = set
+		}
+		set[conn] = struct{}{}
+	}
+	if memberID != "" {
+		h.memberCounts[memberID]++
+	}
+	h.mu.Unlock()
+
+	return func() {
+		conn.once.Do(func() {
+			h.mu.Lock()
+			if deviceID != "" {
+				if set := h.external[deviceID]; set != nil {
+					delete(set, conn)
+					if len(set) == 0 {
+						delete(h.external, deviceID)
+					}
+				}
+			}
+			if memberID != "" {
+				if n := h.memberCounts[memberID] - 1; n <= 0 {
+					delete(h.memberCounts, memberID)
+				} else {
+					h.memberCounts[memberID] = n
+				}
+			}
+			h.mu.Unlock()
+		})
+	}
 }
 
 // WakeSubscriberCount returns the number of active wake subscriptions.
@@ -228,6 +298,18 @@ func (h *Hub) ConnectionStats() ConnectionStats {
 	for _, set := range h.wakers {
 		stats.Web += len(set)
 	}
+	for deviceID, set := range h.external {
+		for ec := range set {
+			switch {
+			case ec.platform == model.DevicePlatformIOS:
+				stats.IOS++
+			case strings.HasPrefix(deviceID, "webdev_"):
+				stats.Web++
+			default:
+				stats.Hosts++
+			}
+		}
+	}
 	stats.Total = stats.Hosts + stats.IOS + stats.Web
 	return stats
 }
@@ -240,7 +322,18 @@ func (h *Hub) IsDeviceConnected(deviceID string) bool {
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return len(h.clients[deviceID]) > 0 || len(h.wakers[deviceID]) > 0
+	return len(h.clients[deviceID]) > 0 || len(h.wakers[deviceID]) > 0 || len(h.external[deviceID]) > 0
+}
+
+// IsMemberConnected reports whether memberID currently has at least one active
+// device or web session connected to the hub in O(1) time.
+func (h *Hub) IsMemberConnected(memberID string) bool {
+	if h == nil || memberID == "" {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.memberCounts[memberID] > 0
 }
 
 func (h *Hub) register(c *client) {
@@ -252,12 +345,24 @@ func (h *Hub) register(c *client) {
 		h.clients[c.deviceID] = set
 	}
 	set[c] = struct{}{}
+	if c.memberID != "" {
+		h.memberCounts[c.memberID]++
+	}
 }
 
 func (h *Hub) unregister(c *client) {
 	h.mu.Lock()
 	if set := h.clients[c.deviceID]; set != nil {
-		delete(set, c)
+		if _, existed := set[c]; existed {
+			delete(set, c)
+			if c.memberID != "" {
+				if n := h.memberCounts[c.memberID] - 1; n <= 0 {
+					delete(h.memberCounts, c.memberID)
+				} else {
+					h.memberCounts[c.memberID] = n
+				}
+			}
+		}
 		if len(set) == 0 {
 			delete(h.clients, c.deviceID)
 		}

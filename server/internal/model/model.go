@@ -152,6 +152,7 @@ type Member struct {
 	CreatedAt     Timestamp       `json:"created_at"`
 	UpdatedAt     Timestamp       `json:"updated_at"`
 	OffboardedAt  *Timestamp      `json:"offboarded_at"`
+	Online        bool            `json:"online"`
 }
 
 // MarshalJSON ensures empty/nil Metadata serializes as JSON null.
@@ -162,6 +163,16 @@ func (m Member) MarshalJSON() ([]byte, error) {
 		out.Metadata = json.RawMessage("null")
 	}
 	return json.Marshal(out)
+}
+
+type DevicePushToken struct {
+	DeviceID    string    `json:"device_id"`
+	MemberID    string    `json:"member_id"`
+	Platform    string    `json:"platform"`
+	Token       string    `json:"token"`
+	Environment string    `json:"environment"`
+	BundleID    string    `json:"bundle_id"`
+	UpdatedAt   Timestamp `json:"updated_at"`
 }
 
 type TrustedDevice struct {
@@ -392,6 +403,21 @@ func ValidateTopic(topic *string) error {
 		return NewError(CodeInvalidArgument, "Channel topic must be at most 512 characters.")
 	}
 	return nil
+}
+
+// ValidatePushToken validates and normalizes an APNs hex device push token (64..256 hex chars).
+func ValidatePushToken(raw string) (string, error) {
+	tok := strings.ToLower(strings.TrimSpace(raw))
+	if len(tok) < 64 || len(tok) > 256 {
+		return "", NewError(CodeInvalidArgument, "token must be a 64..256 character hexadecimal string.")
+	}
+	for i := 0; i < len(tok); i++ {
+		ch := tok[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return "", NewError(CodeInvalidArgument, "token must contain only hexadecimal characters.")
+		}
+	}
+	return tok, nil
 }
 
 func CanonicalDMKey(a, b string) string {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	c "github.com/RichToyo/Gian-IM/pkg/contract"
 	"github.com/RichToyo/Gian-IM/pkg/core"
@@ -32,6 +33,9 @@ type Options struct {
 	Store              store.Store
 	Directory          Directory
 	Attachments        httpapi.AttachmentStore
+	OnMessageCreated   func(conv c.Conversation, msg c.Message)
+	OnWSConnect        func(deviceID, memberID, platform string) func()
+	WorkingTTL         time.Duration
 }
 
 type resolver struct {
@@ -78,9 +82,15 @@ func RegisterWithOptions(ctx context.Context, mux *http.ServeMux, db *sql.DB, de
 	if dir != nil {
 		hostResolver = r
 	}
-	mux.Handle("/v2/", httpapi.NewWithOptions(core.New(st, nil, nil), r, httpapi.Options{
+	svc := core.New(st, nil, nil)
+	if opts.OnMessageCreated != nil {
+		svc.SetOnMessageCreated(opts.OnMessageCreated)
+	}
+	mux.Handle("/v2/", httpapi.NewWithOptions(svc, r, httpapi.Options{
 		HostResolver: hostResolver,
 		Attachments:  attStore,
+		WorkingTTL:   opts.WorkingTTL,
+		OnWSConnect:  opts.OnWSConnect,
 	}))
 	return nil
 }
@@ -250,6 +260,9 @@ func (a resolver) AuthenticateMulti(r *http.Request) (httpapi.AuthContext, error
 			CompanyID:     company,
 			Actor:         actor,
 			VisibleActors: visible,
+			DeviceID:      p.Device.ID,
+			MemberID:      p.Member.ID,
+			Platform:      string(p.Device.Platform),
 		}, nil
 	}
 	if a.web == nil {
@@ -277,6 +290,7 @@ func (a resolver) AuthenticateMulti(r *http.Request) (httpapi.AuthContext, error
 		CompanyID:     session.Identity.Company.ID,
 		Actor:         actor,
 		VisibleActors: []c.Actor{actor},
+		MemberID:      session.Identity.MemberID,
 	}, nil
 }
 

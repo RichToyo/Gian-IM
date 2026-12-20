@@ -62,11 +62,29 @@ var _ API = (*Service)(nil)
 type Service struct {
 	store.Reader
 	store.EventLog
-	db      store.Store
-	clock   Clock
-	ids     IDGen
-	mu      sync.Mutex
-	changed chan struct{}
+	db               store.Store
+	clock            Clock
+	ids              IDGen
+	mu               sync.Mutex
+	changed          chan struct{}
+	onMessageCreated func(conv c.Conversation, msg c.Message)
+}
+
+// SetOnMessageCreated registers an optional callback invoked after a brand-new
+// message is durably committed (never invoked on idempotent client_msg_id replays).
+func (s *Service) SetOnMessageCreated(fn func(conv c.Conversation, msg c.Message)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onMessageCreated = fn
+}
+
+func (s *Service) notifyMessageCreated(conv c.Conversation, msg c.Message) {
+	s.mu.Lock()
+	fn := s.onMessageCreated
+	s.mu.Unlock()
+	if fn != nil {
+		fn(conv, msg)
+	}
 }
 
 // New uses UTC wall time and time-prefixed random IDs for nil dependencies.

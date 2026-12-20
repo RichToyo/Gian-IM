@@ -449,6 +449,9 @@ FROM trusted_devices WHERE id = ? FOR UPDATE`, deviceID))
 		ts := model.NewTimestamp(now)
 		d.RevokedAt = &ts
 	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM device_push_tokens WHERE device_id = ?", deviceID); err != nil && !isMySQLTableMissing(err) {
+		return nil, wrapDBErr(err)
+	}
 
 	if err := tx.Commit(); err != nil {
 		return nil, wrapDBErr(err)
@@ -517,6 +520,9 @@ func (s *MySQLStore) OffboardMember(ctx context.Context, memberID string) (*Offb
 			if _, err := tx.ExecContext(ctx, "UPDATE trusted_devices SET status = 'revoked', revoked_at = ? WHERE member_id = ? AND status = 'active'", now, memberID); err != nil {
 				return nil, wrapDBErr(err)
 			}
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM device_push_tokens WHERE member_id = ?", memberID); err != nil && !isMySQLTableMissing(err) {
+			return nil, wrapDBErr(err)
 		}
 
 		botRows, err := tx.QueryContext(ctx, selectMemberSQL+" WHERE kind = 'bot' AND owner_member_id = ? AND status = 'active' FOR UPDATE", memberID)
@@ -2494,6 +2500,115 @@ func equalStrPtr(a, b *string) bool {
 func isMySQLDupEntry(err error) bool {
 	var me *mysql.MySQLError
 	return errors.As(err, &me) && me.Number == 1062
+}
+
+func isMySQLTableMissing(err error) bool {
+	var me *mysql.MySQLError
+	return errors.As(err, &me) && me.Number == 1146
+}
+
+func (s *MySQLStore) UpsertDevicePushToken(ctx context.Context, tok model.DevicePushToken) error {
+	env := tok.Environment
+	if env == "" {
+		env = "production"
+	}
+	platform := tok.Platform
+	if platform == "" {
+		platform = "ios"
+	}
+	now := tok.UpdatedAt.Time.UTC().Truncate(time.Millisecond)
+	if now.IsZero() {
+		now = time.Now().UTC().Truncate(time.Millisecond)
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO device_push_tokens (device_id, environment, member_id, platform, token, bundle_id, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON DUPLICATE KEY UPDATE
+  member_id = VALUES(member_id),
+  platform = VALUES(platform),
+  token = VALUES(token),
+  bundle_id = VALUES(bundle_id),
+  updated_at = VALUES(updated_at)`,
+		tok.DeviceID, env, tok.MemberID, platform, tok.Token, tok.BundleID, now,
+	)
+	return wrapDBErr(err)
+}
+
+func (s *MySQLStore) DeleteDevicePushTokens(ctx context.Context, deviceID string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM device_push_tokens WHERE device_id = ?", deviceID)
+	if isMySQLTableMissing(err) {
+		return nil
+	}
+	return wrapDBErr(err)
+}
+
+func (s *MySQLStore) DeleteDevicePushTokenByValue(ctx context.Context, token string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM device_push_tokens WHERE token = ?", token)
+	if isMySQLTableMissing(err) {
+		return nil
+	}
+	return wrapDBErr(err)
+}
+
+func (s *MySQLStore) ListActivePushTokensByMember(ctx context.Context, memberID string) ([]model.DevicePushToken, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT p.device_id, p.member_id, p.platform, p.token, p.environment, p.bundle_id, p.updated_at
+FROM device_push_tokens p
+JOIN trusted_devices d ON d.id = p.device_id
+WHERE p.member_id = ? AND d.status = 'active'
+ORDER BY p.updated_at DESC, p.device_id ASC, p.environment ASC`, memberID)
+	if err != nil {
+		if isMySQLTableMissing(err) {
+			return []model.DevicePushToken{}, nil
+		}
+		return nil, wrapDBErr(err)
+	}
+	defer rows.Close()
+	return scanPushTokens(rows)
+}
+
+func (s *MySQLStore) ListActivePushTokens(ctx context.Context, deviceID string) ([]model.DevicePushToken, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if strings.TrimSpace(deviceID) != "" {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT p.device_id, p.member_id, p.platform, p.token, p.environment, p.bundle_id, p.updated_at
+FROM device_push_tokens p
+JOIN trusted_devices d ON d.id = p.device_id
+WHERE p.device_id = ? AND d.status = 'active'
+ORDER BY p.updated_at DESC, p.environment ASC`, deviceID)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT p.device_id, p.member_id, p.platform, p.token, p.environment, p.bundle_id, p.updated_at
+FROM device_push_tokens p
+JOIN trusted_devices d ON d.id = p.device_id
+WHERE d.status = 'active'
+ORDER BY p.updated_at DESC, p.device_id ASC, p.environment ASC`)
+	}
+	if err != nil {
+		if isMySQLTableMissing(err) {
+			return []model.DevicePushToken{}, nil
+		}
+		return nil, wrapDBErr(err)
+	}
+	defer rows.Close()
+	return scanPushTokens(rows)
+}
+
+func scanPushTokens(rows *sql.Rows) ([]model.DevicePushToken, error) {
+	out := []model.DevicePushToken{}
+	for rows.Next() {
+		var tok model.DevicePushToken
+		var updatedAt time.Time
+		if err := rows.Scan(&tok.DeviceID, &tok.MemberID, &tok.Platform, &tok.Token, &tok.Environment, &tok.BundleID, &updatedAt); err != nil {
+			return nil, wrapDBErr(err)
+		}
+		tok.UpdatedAt = model.NewTimestamp(updatedAt)
+		out = append(out, tok)
+	}
+	return out, wrapDBErr(rows.Err())
 }
 
 func wrapDBErr(err error) error {

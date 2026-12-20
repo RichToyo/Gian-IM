@@ -18,6 +18,9 @@ import (
 	c "github.com/RichToyo/Gian-IM/pkg/contract"
 	v2mysql "github.com/RichToyo/Gian-IM/pkg/store/mysql"
 	"github.com/RichToyo/Gian-IM/server/internal/db"
+	"github.com/RichToyo/Gian-IM/server/internal/model"
+	"github.com/RichToyo/Gian-IM/server/internal/push"
+	"github.com/RichToyo/Gian-IM/server/internal/store"
 	"github.com/RichToyo/Gian-IM/server/internal/webauth"
 )
 
@@ -308,5 +311,64 @@ func TestMySQLAdminConsoleV1EndToEnd(t *testing.T) {
 	}
 	if _, _, err := webStore.GetSession(ctx, webauth.HashToken(s2), now, false); err != webauth.ErrSessionRevoked {
 		t.Fatalf("other session err=%v want ErrSessionRevoked", err)
+	}
+
+	// 9. iOS push token persistence (migration 013), real HTTP/2 APNs test delivery, and revoke cleanup.
+	iosDeviceID := "dev_ios_" + suffix
+	mustExec(`INSERT INTO trusted_devices(id, member_id, device_label, platform, public_key, status) VALUES(?, ?, "Toyo's iPhone Duo", 'ios', ?, 'active')`, iosDeviceID, ownerID, "pk_ios_"+suffix)
+	v1MySQL := store.NewMySQLStore(conn)
+	iosHexToken := strings.Repeat("a1", 32)
+	if err := v1MySQL.UpsertDevicePushToken(ctx, model.DevicePushToken{
+		DeviceID:    iosDeviceID,
+		MemberID:    ownerID,
+		Platform:    "ios",
+		Token:       iosHexToken,
+		Environment: "production",
+		BundleID:    "com.gian.mysql.prod",
+		UpdatedAt:   model.NewTimestamp(now),
+	}); err != nil {
+		t.Fatalf("UpsertDevicePushToken: %v", err)
+	}
+
+	var gotHTTP2 int
+	apnsMock := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHTTP2 = r.ProtoMajor
+		w.WriteHeader(http.StatusOK)
+	}))
+	apnsMock.EnableHTTP2 = true
+	apnsMock.StartTLS()
+	defer apnsMock.Close()
+
+	srv.deps.APNsSender = push.NewSender(push.SenderOptions{
+		HTTPClient:        apnsMock.Client(),
+		ProductionBaseURL: apnsMock.URL,
+		SandboxBaseURL:    apnsMock.URL,
+		EncryptionKey:     DeriveEncryptionKey("mysql-integration-secret"),
+	})
+	srv.deps.LookupPushTokens = func(ctx context.Context, _ string, devID string) ([]model.DevicePushToken, error) {
+		return v1MySQL.ListActivePushTokens(ctx, devID)
+	}
+	srv.deps.PrunePushToken = func(ctx context.Context, tok string) error {
+		return v1MySQL.DeleteDevicePushTokenByValue(ctx, tok)
+	}
+
+	realTest := decodeResponse[TestAPNsResponse](t, doReq("POST", "/v1/web/admin/push/apns/test", TestAPNsRequest{DeviceID: &iosDeviceID}))
+	if !realTest.OK || gotHTTP2 != 2 {
+		t.Fatalf("expected real HTTP/2 APNs delivery: resp=%+v proto=%d", realTest, gotHTTP2)
+	}
+	afterAPNs := decodeResponse[APNsConfigResponse](t, doReq("GET", "/v1/web/admin/push/apns", nil))
+	if afterAPNs.Stats24h.Sent != 1 {
+		t.Fatalf("expected stats_24h.sent=1 in MySQL, got %+v", afterAPNs.Stats24h)
+	}
+
+	// Revoking iOS device via admin endpoint removes its device_push_tokens row automatically.
+	requireStatus(t, doReq("POST", "/v1/web/admin/devices/"+iosDeviceID+"/revoke", map[string]any{}), http.StatusOK)
+	remaining, err := v1MySQL.ListActivePushTokens(ctx, iosDeviceID)
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("expected 0 push tokens after revoke, got %+v err=%v", remaining, err)
+	}
+	var rawTokenCount int
+	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM device_push_tokens WHERE device_id=?", iosDeviceID).Scan(&rawTokenCount); err != nil || rawTokenCount != 0 {
+		t.Fatalf("expected device_push_tokens row deleted on revoke, count=%d err=%v", rawTokenCount, err)
 	}
 }

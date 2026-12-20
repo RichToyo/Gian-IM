@@ -181,6 +181,9 @@ func (s *SQLBackend) RevokeDevice(ctx context.Context, companyID, deviceID strin
 	if count == 0 {
 		return ErrNotFound
 	}
+	if _, err := s.DB.ExecContext(ctx, `DELETE FROM device_push_tokens WHERE device_id=?`, deviceID); err != nil && !isTableMissingErr(err) {
+		return err
+	}
 	return nil
 }
 
@@ -238,6 +241,9 @@ func (s *SQLBackend) OffboardMember(ctx context.Context, companyID, actorID, mem
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE trusted_devices SET status='revoked',revoked_at=COALESCE(revoked_at,?) WHERE member_id=?`, now, memberID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM device_push_tokens WHERE member_id=?`, memberID); err != nil && !isTableMissingErr(err) {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE members SET status='offboarded',offboarded_at=? WHERE owner_member_id=? AND kind='bot' AND status='active'`, now, memberID); err != nil {

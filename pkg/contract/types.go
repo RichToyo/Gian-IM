@@ -79,6 +79,8 @@ type Message struct {
 	DeletedAt      *time.Time      `json:"deleted_at,omitempty"`
 	Seq            int64           `json:"seq"`
 	CreatedAt      time.Time       `json:"created_at"`
+	ReplyCount     int             `json:"reply_count,omitempty"`
+	LastReplyAt    *time.Time      `json:"last_reply_at,omitempty"`
 	Reactions      []Reaction      `json:"reactions,omitempty"`
 	Pending        bool            `json:"pending,omitempty"`
 }
@@ -201,4 +203,11 @@ const (
 	MemberUpdated       EventType = "member.updated"
 	MemberRemoved       EventType = "member.removed"
 	AskUpdated          EventType = "ask.updated"
+	WorkingUpdated      EventType = "working.updated"
+)
+
+const (
+	WorkingPhaseWorking  = "working"
+	WorkingPhaseThinking = "thinking"
+	WorkingPhaseIdle     = "idle"
 )

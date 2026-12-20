@@ -20,6 +20,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/RichToyo/Gian-IM/server/internal/model"
 )
 
 func generateTestP8PEM(t *testing.T, curve elliptic.Curve) string {
@@ -309,6 +311,45 @@ func TestAPNsConfigEncryptionTOTPAndTestEndpoint(t *testing.T) {
 	afterPush := decodeResponse[APNsConfigResponse](t, f.request(t, "GET", "/v1/web/admin/push/apns", nil))
 	if afterPush.Stats24h.Sent != 1 || afterPush.Stats24h.Failed != 0 {
 		t.Fatalf("expected stats_24h={1,0}, got %+v", afterPush.Stats24h)
+	}
+
+	// Test with LookupPushTokens (no device_id -> auto-picks registered iOS token) and Apple 410 pruning.
+	prunedToken := ""
+	staleHex := strings.Repeat("99", 32)
+	f.server.deps.LookupPushToken = nil
+	f.server.deps.LookupPushTokens = func(context.Context, string, string) ([]model.DevicePushToken, error) {
+		return []model.DevicePushToken{{
+			DeviceID: "ios-dev-2", MemberID: "member-1", Platform: "ios", Token: staleHex, Environment: "production", BundleID: "com.gian.im.prod",
+		}}, nil
+	}
+	f.server.deps.PrunePushToken = func(_ context.Context, tok string) error {
+		prunedToken = tok
+		return nil
+	}
+	f.server.deps.APNsHTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusGone,
+				Body:       io.NopCloser(strings.NewReader(`{"reason":"Unregistered"}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	goneResp := decodeResponse[TestAPNsResponse](t, f.request(t, "POST", "/v1/web/admin/push/apns/test", map[string]any{}))
+	if goneResp.OK || prunedToken != staleHex {
+		t.Fatalf("expected 410 to fail and prune token: resp=%+v pruned=%q", goneResp, prunedToken)
+	}
+	afterGone := decodeResponse[APNsConfigResponse](t, f.request(t, "GET", "/v1/web/admin/push/apns", nil))
+	if afterGone.Stats24h.Sent != 1 || afterGone.Stats24h.Failed != 1 {
+		t.Fatalf("expected stats_24h={1,1}, got %+v", afterGone.Stats24h)
+	}
+
+	// Device revoke triggers OnDeviceRevoked cleanup hook.
+	revokedID := ""
+	f.server.deps.OnDeviceRevoked = func(_ context.Context, id string) { revokedID = id }
+	requireStatus(t, f.request(t, "POST", "/v1/web/admin/devices/device-1/revoke", []byte{}), http.StatusOK)
+	if revokedID != "device-1" {
+		t.Fatalf("expected OnDeviceRevoked(device-1), got %q", revokedID)
 	}
 }
 

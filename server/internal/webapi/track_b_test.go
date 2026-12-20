@@ -111,18 +111,18 @@ func TestWebMembersListPresenceMetadataAndProfilePatch(t *testing.T) {
 	for _, m := range resp.Members {
 		byID[m.ID] = m
 	}
-	if byID[aliceID].Presence != "online" {
-		t.Fatalf("alice presence=%q, want online", byID[aliceID].Presence)
+	if byID[aliceID].Presence != "online" || !byID[aliceID].Online {
+		t.Fatalf("alice presence=%q online=%v, want online/true", byID[aliceID].Presence, byID[aliceID].Online)
 	}
 	if byID[aliceID].LastActiveAt == nil || *byID[aliceID].LastActiveAt != seenAt.Format(time.RFC3339Nano) {
 		t.Fatalf("alice last_active_at=%v, want %s", byID[aliceID].LastActiveAt, seenAt.Format(time.RFC3339Nano))
 	}
-	if byID[bobID].Presence != "offline" {
-		t.Fatalf("bob presence=%q, want offline", byID[bobID].Presence)
+	if byID[bobID].Presence != "offline" || byID[bobID].Online {
+		t.Fatalf("bob presence=%q online=%v, want offline/false", byID[bobID].Presence, byID[bobID].Online)
 	}
 	gotBot := byID[bot.ID]
-	if gotBot.Presence != "online" {
-		t.Fatalf("bot presence=%q, want online", gotBot.Presence)
+	if gotBot.Presence != "online" || !gotBot.Online {
+		t.Fatalf("bot presence=%q online=%v, want online/true", gotBot.Presence, gotBot.Online)
 	}
 	if gotBot.LastActiveAt == nil || *gotBot.LastActiveAt != seenAt.Format(time.RFC3339Nano) {
 		t.Fatalf("bot last_active_at=%v, want %s", gotBot.LastActiveAt, seenAt.Format(time.RFC3339Nano))
@@ -142,7 +142,7 @@ func TestWebMembersListPresenceMetadataAndProfilePatch(t *testing.T) {
 		t.Fatalf("list bots: %d %s", rec.Code, rec.Body.String())
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
-	if len(resp.Members) != 1 || resp.Members[0].Presence != "offline" {
+	if len(resp.Members) != 1 || resp.Members[0].Presence != "offline" || resp.Members[0].Online {
 		t.Fatalf("expected 1 offline bot, got %+v", resp.Members)
 	}
 

@@ -60,6 +60,7 @@ type Member struct {
 	Role         *string         `json:"role,omitempty"`
 	Status       string          `json:"status"`
 	Presence     string          `json:"presence,omitempty"`
+	Online       bool            `json:"online"`
 	HostDeviceID *string         `json:"host_device_id,omitempty"`
 	HostLabel    *string         `json:"host_label,omitempty"`
 	LastActiveAt *string         `json:"last_active_at,omitempty"`

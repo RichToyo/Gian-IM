@@ -229,4 +229,11 @@ type Store interface {
 	// Optional HTTP Idempotency-Key persistence for local-first outbox replay
 	GetIdempotencyRecord(ctx context.Context, deviceID, method, path, key string) (*IdempotencyRecord, error)
 	SaveIdempotencyRecord(ctx context.Context, rec IdempotencyRecord) error
+
+	// Device Push Tokens (APNs)
+	UpsertDevicePushToken(ctx context.Context, tok model.DevicePushToken) error
+	DeleteDevicePushTokens(ctx context.Context, deviceID string) error
+	DeleteDevicePushTokenByValue(ctx context.Context, token string) error
+	ListActivePushTokensByMember(ctx context.Context, memberID string) ([]model.DevicePushToken, error)
+	ListActivePushTokens(ctx context.Context, deviceID string) ([]model.DevicePushToken, error)
 }

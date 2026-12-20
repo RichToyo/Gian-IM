@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	c "github.com/RichToyo/Gian-IM/pkg/contract"
 	"github.com/RichToyo/Gian-IM/pkg/core"
@@ -23,6 +25,9 @@ type AuthContext struct {
 	CompanyID     string
 	Actor         c.Actor
 	VisibleActors []c.Actor
+	DeviceID      string
+	MemberID      string
+	Platform      string
 }
 
 // MultiActorAuthenticator is optionally implemented by authenticators that
@@ -45,12 +50,16 @@ type AttachmentStore interface {
 type Options struct {
 	HostResolver HostResolver
 	Attachments  AttachmentStore
+	WorkingTTL   time.Duration
+	Now          func() time.Time
+	OnWSConnect  func(deviceID, memberID, platform string) func()
 }
 
 type handler struct {
 	service *core.Service
 	auth    Authenticator
 	opts    Options
+	working *workingHub
 }
 
 type session struct {
@@ -58,8 +67,13 @@ type session struct {
 	company       string
 	actor         c.Actor
 	visibleActors []c.Actor
+	deviceID      string
+	memberID      string
+	platform      string
 	resolver      HostResolver
 	attachments   AttachmentStore
+	working       *workingHub
+	onWSConnect   func(deviceID, memberID, platform string) func()
 }
 
 func New(service *core.Service, auth Authenticator) http.Handler {
@@ -67,7 +81,12 @@ func New(service *core.Service, auth Authenticator) http.Handler {
 }
 
 func NewWithOptions(service *core.Service, auth Authenticator, opts Options) http.Handler {
-	return &handler{service: service, auth: auth, opts: opts}
+	return &handler{
+		service: service,
+		auth:    auth,
+		opts:    opts,
+		working: newWorkingHub(opts.WorkingTTL, opts.Now),
+	}
 }
 
 var forbidden = &c.Error{Code: c.Forbidden, Message: "access denied"}
@@ -133,8 +152,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		company:       ac.CompanyID,
 		actor:         ac.Actor,
 		visibleActors: ac.VisibleActors,
+		deviceID:      ac.DeviceID,
+		memberID:      ac.MemberID,
+		platform:      ac.Platform,
 		resolver:      h.opts.HostResolver,
 		attachments:   h.opts.Attachments,
+		working:       h.working,
+		onWSConnect:   h.opts.OnWSConnect,
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/v2/ws" {
 		s.stream(w, r)
@@ -358,6 +382,12 @@ func (s session) read(r *http.Request) (any, error) {
 			}
 		}
 		return s.ListPendingAsks(ctx, s.company, convID, s.visibleActorIDs())
+	}
+	if convID, sub, ok := parseConversationSubpath(r.URL.Path); ok && sub == "working" {
+		if _, err := s.accessRead(ctx, convID); err != nil {
+			return nil, err
+		}
+		return WorkingResponse{Items: s.working.List(s.company, convID)}, nil
 	}
 	id := q.Get("conversation_id")
 	if id == "" {
@@ -625,7 +655,107 @@ func (s session) write(ctx context.Context, path string, data []byte) (any, erro
 		}
 		return s.CancelAsk(ctx, cmd)
 	}
+	if convID, sub, ok := parseConversationSubpath(path); ok {
+		switch sub {
+		case "working":
+			return s.setWorking(ctx, convID, data)
+		case "messages":
+			var cmd c.SendMessageCmd
+			if json.Unmarshal(data, &cmd) != nil {
+				return nil, invalid
+			}
+			if cmd.ConversationID != "" && cmd.ConversationID != convID {
+				return nil, invalid
+			}
+			cmd.ConversationID = convID
+			if err := s.checkActor(&cmd.Actor); err != nil {
+				return nil, err
+			}
+			if _, err := s.accessWrite(ctx, convID); err != nil {
+				return nil, err
+			}
+			return s.SendMessage(ctx, cmd)
+		}
+	}
 	return nil, missing
+}
+
+func parseConversationSubpath(path string) (string, string, bool) {
+	const prefix = "/v2/conversations/"
+	if !strings.HasPrefix(path, prefix) {
+		return "", "", false
+	}
+	rest := strings.TrimPrefix(path, prefix)
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
+func (s session) setWorking(ctx context.Context, convID string, data []byte) (any, error) {
+	var req struct {
+		ActorID string `json:"actor_id,omitempty"`
+		RootID  string `json:"root_id,omitempty"`
+		Phase   string `json:"phase"`
+		Label   string `json:"label,omitempty"`
+	}
+	if json.Unmarshal(data, &req) != nil {
+		return nil, invalid
+	}
+	phase := strings.ToLower(strings.TrimSpace(req.Phase))
+	switch phase {
+	case c.WorkingPhaseWorking, c.WorkingPhaseThinking, c.WorkingPhaseIdle:
+	default:
+		return nil, &c.Error{Code: c.Invalid, Message: "phase must be working, thinking, or idle"}
+	}
+	label := strings.TrimSpace(req.Label)
+	if !utf8.ValidString(label) || len(label) > 256 {
+		return nil, &c.Error{Code: c.Invalid, Message: "label must be valid UTF-8 and at most 256 bytes"}
+	}
+	rootID := strings.TrimSpace(req.RootID)
+
+	targetActor := s.actor
+	if reqActorID := strings.TrimSpace(req.ActorID); reqActorID != "" {
+		matched := false
+		for _, a := range s.visibleActors {
+			if a.ID == reqActorID {
+				targetActor = a
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, forbidden
+		}
+	}
+
+	v, err := s.GetConversation(ctx, convID)
+	if err != nil {
+		return nil, err
+	}
+	if v.CompanyID != s.company {
+		return nil, missing
+	}
+	isMember, err := s.memberActor(ctx, convID, targetActor)
+	if err != nil {
+		return nil, err
+	}
+	if !isMember {
+		return nil, forbidden
+	}
+
+	ev := s.working.Set(s.company, convID, targetActor.ID, rootID, phase, label)
+	return WorkingUpdateResponse{
+		OK:             true,
+		ConversationID: ev.ConversationID,
+		ActorID:        ev.ActorID,
+		RootID:         ev.RootID,
+		Phase:          ev.Phase,
+		Label:          ev.Label,
+		UpdatedAt:      ev.UpdatedAt,
+		ExpiresAt:      ev.ExpiresAt,
+	}, nil
 }
 
 func (s session) uploadAttachment(w http.ResponseWriter, r *http.Request) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	c "github.com/RichToyo/Gian-IM/pkg/contract"
 )
@@ -89,14 +90,110 @@ func (r reader) ListMembers(ctx context.Context, id string) ([]c.Member, error) 
 }
 
 func (r reader) GetMessage(ctx context.Context, id, message string) (c.Message, error) {
-	return one[c.Message](ctx, r, "SELECT data FROM im_v2_messages WHERE conv=? AND id=?", id, message)
+	v, err := one[c.Message](ctx, r, "SELECT data FROM im_v2_messages WHERE conv=? AND id=?", id, message)
+	if err != nil {
+		return v, err
+	}
+	if v.RootID == "" {
+		msgs := []c.Message{v}
+		if err := r.attachReplySummaries(ctx, id, msgs); err != nil {
+			return c.Message{}, err
+		}
+		v = msgs[0]
+	}
+	return v, nil
 }
 
 func (r reader) ListMessages(ctx context.Context, id, root string) ([]c.Message, error) {
 	if root == "" {
-		return list[c.Message](ctx, r, mainQuery, id)
+		msgs, err := list[c.Message](ctx, r, mainQuery, id)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.attachReplySummaries(ctx, id, msgs); err != nil {
+			return nil, err
+		}
+		return msgs, nil
 	}
 	return list[c.Message](ctx, r, threadQuery, id, root, root)
+}
+
+type replySummary struct {
+	count       int
+	lastReplyAt time.Time
+}
+
+func (r reader) attachReplySummaries(ctx context.Context, convID string, msgs []c.Message) error {
+	rootIDs := make([]string, 0, len(msgs))
+	for i := range msgs {
+		msgs[i].ReplyCount = 0
+		msgs[i].LastReplyAt = nil
+		if msgs[i].RootID == "" && msgs[i].ID != "" {
+			rootIDs = append(rootIDs, msgs[i].ID)
+		}
+	}
+	if len(rootIDs) == 0 {
+		return nil
+	}
+	summaries := make(map[string]replySummary, len(rootIDs))
+	const batchSize = 500
+	for start := 0; start < len(rootIDs); start += batchSize {
+		end := start + batchSize
+		if end > len(rootIDs) {
+			end = len(rootIDs)
+		}
+		batch := rootIDs[start:end]
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
+		args := make([]any, 0, 1+len(batch))
+		args = append(args, convID)
+		for _, rid := range batch {
+			args = append(args, rid)
+		}
+		rows, err := r.q.QueryContext(ctx, `SELECT s.root_id, s.cnt, m.data
+			FROM (
+				SELECT root_id, COUNT(*) AS cnt, MAX(seq) AS max_seq
+				FROM im_v2_messages
+				WHERE conv = ? AND root_id IN (`+placeholders+`)
+				  AND (JSON_EXTRACT(CONVERT(data USING utf8mb4), '$.deleted_at') IS NULL
+				       OR JSON_TYPE(JSON_EXTRACT(CONVERT(data USING utf8mb4), '$.deleted_at')) = 'NULL')
+				GROUP BY root_id
+			) s
+			JOIN im_v2_messages m ON m.seq = s.max_seq`, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var rid string
+			var cnt int
+			var raw []byte
+			if err := rows.Scan(&rid, &cnt, &raw); err != nil {
+				rows.Close()
+				return err
+			}
+			var latest c.Message
+			if err := json.Unmarshal(raw, &latest); err != nil {
+				rows.Close()
+				return err
+			}
+			summaries[rid] = replySummary{count: cnt, lastReplyAt: latest.CreatedAt}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+	}
+	for i := range msgs {
+		if msgs[i].RootID != "" {
+			continue
+		}
+		if sum, ok := summaries[msgs[i].ID]; ok && sum.count > 0 {
+			msgs[i].ReplyCount = sum.count
+			t := sum.lastReplyAt
+			msgs[i].LastReplyAt = &t
+		}
+	}
+	return nil
 }
 
 func (r reader) SearchMessages(ctx context.Context, companyID, convID string, visibleActorIDs []string, query string, limit int) ([]c.Message, error) {

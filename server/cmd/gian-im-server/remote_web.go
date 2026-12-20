@@ -14,12 +14,15 @@ import (
 	"strings"
 	"time"
 
+	c "github.com/RichToyo/Gian-IM/pkg/contract"
+	v2mysql "github.com/RichToyo/Gian-IM/pkg/store/mysql"
 	"github.com/RichToyo/Gian-IM/server/internal/api"
 	"github.com/RichToyo/Gian-IM/server/internal/asks"
 	"github.com/RichToyo/Gian-IM/server/internal/auth"
 	"github.com/RichToyo/Gian-IM/server/internal/config"
 	"github.com/RichToyo/Gian-IM/server/internal/id"
 	"github.com/RichToyo/Gian-IM/server/internal/model"
+	"github.com/RichToyo/Gian-IM/server/internal/push"
 	"github.com/RichToyo/Gian-IM/server/internal/store"
 	"github.com/RichToyo/Gian-IM/server/internal/v2bridge"
 	"github.com/RichToyo/Gian-IM/server/internal/webadmin"
@@ -28,7 +31,7 @@ import (
 	"github.com/RichToyo/Gian-IM/server/internal/ws"
 )
 
-func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, conn *sql.DB, verifier *auth.Verifier, hub *ws.Hub, cfg *config.Config, startedAt time.Time, logBuf *webadmin.LogBuffer) error {
+func registerRemoteWeb(ctx context.Context, mux *http.ServeMux, apiSrv *api.Server, st store.Store, conn *sql.DB, verifier *auth.Verifier, hub *ws.Hub, cfg *config.Config, startedAt time.Time, logBuf *webadmin.LogBuffer) error {
 	if conn == nil {
 		return errors.New("remote web requires GIAN_IM_STORE=mysql")
 	}
@@ -69,9 +72,42 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 			CreatedAt:  time.Now().UTC(),
 		})
 	})
+	keySeed := cfg.SecretKey
+	if keySeed == "" {
+		keySeed = cfg.AdminPasswordHash
+	}
+	if keySeed == "" {
+		keySeed = cfg.MySQLDSN
+	}
+	encKey := webadmin.DeriveEncryptionKey(keySeed)
+	apnsSender := push.NewSender(push.SenderOptions{EncryptionKey: encKey})
+
 	if os.Getenv("GIAN_IM_V2_ENABLED") == "true" {
+		v2Store := v2mysql.New(conn)
+		if cfg.AutoMigrate {
+			if err := v2Store.Migrate(context.Background()); err != nil {
+				return fmt.Errorf("migrate V2: %w", err)
+			}
+		}
+		dispatcher := push.NewDispatcher(push.DispatcherOptions{
+			Sender:  apnsSender,
+			Tokens:  st,
+			Configs: &adminAPNsConfigAdapter{backend: adminBackend},
+			Members: &v2PushMemberReader{v2Store: v2Store, db: conn},
+		})
+		go func() {
+			<-ctx.Done()
+			dispatcher.Stop()
+		}()
+		var onWSConnect func(deviceID, memberID, platform string) func()
+		if hub != nil {
+			onWSConnect = func(deviceID, memberID, platform string) func() {
+				return hub.TrackConnection(deviceID, memberID, model.DevicePlatform(platform))
+			}
+		}
 		if err := v2bridge.RegisterWithOptions(context.Background(), mux, conn, verifier, webHandler, v2bridge.Options{
 			Migrate:        cfg.AutoMigrate,
+			Store:          v2Store,
 			AttachmentRoot: cfg.AttachmentRoot,
 			MaxAttachmentBytes: func(ctx context.Context, companyID string) int64 {
 				if companyID == "" {
@@ -83,6 +119,8 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 				}
 				return settings.MaxAttachmentBytes
 			},
+			OnMessageCreated: dispatcher.Enqueue,
+			OnWSConnect:      onWSConnect,
 		}); err != nil {
 			return fmt.Errorf("initialize V2: %w", err)
 		}
@@ -123,13 +161,6 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 			})
 		}
 	}
-	keySeed := cfg.SecretKey
-	if keySeed == "" {
-		keySeed = cfg.AdminPasswordHash
-	}
-	if keySeed == "" {
-		keySeed = cfg.MySQLDSN
-	}
 	webapi.ConfigureAdmin(webadmin.Deps{
 		Backend:   adminBackend,
 		Sessions:  &sqlSessionService{db: conn},
@@ -156,8 +187,21 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 			AdminLoginMaxAttempts:        cfg.AdminLoginMaxAttempts,
 			AdminLoginWindowSeconds:      int(cfg.AdminLoginWindow.Seconds()),
 		},
-		LogBuffer:       logBuf,
-		EncryptionKey:   webadmin.DeriveEncryptionKey(keySeed),
+		LogBuffer:     logBuf,
+		EncryptionKey: encKey,
+		APNsSender:    apnsSender,
+		LookupPushTokens: func(ctx context.Context, _ string, deviceID string) ([]model.DevicePushToken, error) {
+			return st.ListActivePushTokens(ctx, deviceID)
+		},
+		PrunePushToken: func(ctx context.Context, token string) error {
+			return st.DeleteDevicePushTokenByValue(ctx, token)
+		},
+		OnDeviceRevoked: func(ctx context.Context, deviceID string) {
+			_ = st.DeleteDevicePushTokens(ctx, deviceID)
+			if hub != nil {
+				hub.DisconnectDevice(deviceID, model.CodeAuthDeviceRevoked, "Device was revoked.")
+			}
+		},
 		AttachmentRoot:  cfg.AttachmentRoot,
 		BackupDir:       cfg.BackupDir,
 		BackupRetention: cfg.BackupRetention,
@@ -408,4 +452,52 @@ func registerLogoRoutes(mux *http.ServeMux, root string) {
 		}
 		http.ServeFile(w, r, filepath.Join(root, "logos", name))
 	})
+}
+
+type adminAPNsConfigAdapter struct {
+	backend *webadmin.SQLBackend
+}
+
+func (a *adminAPNsConfigAdapter) LoadAPNsCredentials(ctx context.Context, companyID string) (push.APNsCredentials, bool, error) {
+	cfg, _, err := a.backend.GetAPNsConfig(ctx, companyID)
+	if err != nil {
+		return push.APNsCredentials{}, false, err
+	}
+	if !cfg.Configured || len(cfg.P8KeyEnc) == 0 {
+		return push.APNsCredentials{}, false, nil
+	}
+	return push.APNsCredentials{
+		CompanyID:   companyID,
+		TeamID:      cfg.TeamID,
+		KeyID:       cfg.KeyID,
+		Topic:       cfg.Topic,
+		Environment: cfg.Environment,
+		P8KeyEnc:    cfg.P8KeyEnc,
+	}, true, nil
+}
+
+func (a *adminAPNsConfigAdapter) RecordAPNsDelivery(ctx context.Context, companyID string, deviceID *string, status, detail string, at time.Time) error {
+	return a.backend.RecordAPNsDelivery(ctx, companyID, deviceID, status, detail, at)
+}
+
+type v2PushMemberReader struct {
+	v2Store *v2mysql.Store
+	db      *sql.DB
+}
+
+func (r *v2PushMemberReader) ListConversationMembers(ctx context.Context, convID string) ([]c.Member, error) {
+	return r.v2Store.ListMembers(ctx, convID)
+}
+
+func (r *v2PushMemberReader) ResolveSenderName(ctx context.Context, memberID string) string {
+	var displayName, handle string
+	if err := r.db.QueryRowContext(ctx, "SELECT display_name, handle FROM members WHERE id = ?", memberID).Scan(&displayName, &handle); err == nil {
+		if strings.TrimSpace(displayName) != "" {
+			return strings.TrimSpace(displayName)
+		}
+		if strings.TrimSpace(handle) != "" {
+			return strings.TrimSpace(handle)
+		}
+	}
+	return memberID
 }

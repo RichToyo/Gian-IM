@@ -73,3 +73,26 @@ func TestMigration012AdminConsoleV1(t *testing.T) {
 		t.Fatal("migration 012 includes a plaintext secret column")
 	}
 }
+
+func TestMigration013IOSPushTokens(t *testing.T) {
+	data, err := migrations.FS.ReadFile("013_ios_push_tokens.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlText := string(data)
+	for _, required := range []string{
+		"CREATE TABLE IF NOT EXISTS device_push_tokens",
+		"device_id",
+		"member_id",
+		"platform",
+		"token",
+		"environment",
+		"bundle_id",
+		"updated_at",
+		"PRIMARY KEY (device_id, environment)",
+	} {
+		if !strings.Contains(sqlText, required) {
+			t.Errorf("migration 013 missing %q", required)
+		}
+	}
+}

@@ -163,6 +163,28 @@ func TestEnrollDeviceFromAdminInviteSingleUserResolution(t *testing.T) {
 		}
 	})
 
+	t.Run("enrolls ios device bound to single owner without duplicate member", func(t *testing.T) {
+		iosIn := EnrollInput{
+			CodeHash:    "hash",
+			PublicKey:   "pk-ios",
+			DeviceLabel: "Toyo's iPhone Duo",
+			Platform:    model.DevicePlatformIOS,
+		}
+		st := &enrollStubState{
+			targetMemberID: nil,
+			issuedBy:       nil,
+			ownerMemberID:  "mem-toyo",
+			memberRows:     map[string][]driver.Value{"mem-toyo": memberStubRow("mem-toyo", "toyo", "Toyo")},
+		}
+		res, err := newEnrollStubStore(t, st).EnrollDeviceFromAdminInvite(context.Background(), iosIn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Member.ID != "mem-toyo" || res.Device.Platform != model.DevicePlatformIOS || res.Device.DeviceLabel != "Toyo's iPhone Duo" || st.insertedMember {
+			t.Fatalf("unexpected iOS enroll result: member=%+v device=%+v insertedMember=%v", res.Member, res.Device, st.insertedMember)
+		}
+	})
+
 	t.Run("returns error instead of creating phantom member when no owner exists", func(t *testing.T) {
 		st := &enrollStubState{
 			targetMemberID: nil,

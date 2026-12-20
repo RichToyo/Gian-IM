@@ -2,7 +2,6 @@ package webadmin
 
 import (
 	"bytes"
-	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdsa"
@@ -14,10 +13,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"io"
 	"math/big"
-	"net/http"
 	"strings"
 	"time"
 )
@@ -151,40 +148,6 @@ func SignAPNsJWT(key *ecdsa.PrivateKey, teamID, keyID string, now time.Time) (st
 		return "", errors.New("ECDSA P-256 signature encoding check failed")
 	}
 	return signingInput + "." + enc.EncodeToString(sig), nil
-}
-
-func sendAPNsTestNotification(ctx context.Context, client *http.Client, cfg APNsStoredConfig, jwtToken, deviceToken string) (bool, string) {
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
-	}
-	host := "https://api.sandbox.push.apple.com"
-	if cfg.Environment == APNsEnvProduction {
-		host = "https://api.push.apple.com"
-	}
-	payload := []byte(`{"aps":{"alert":{"title":"Gian-IM","body":"APNs test notification"},"sound":"default"}}`)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, host+"/3/device/"+deviceToken, bytes.NewReader(payload))
-	if err != nil {
-		return false, "Failed to construct APNs request."
-	}
-	req.Header.Set("Authorization", "bearer "+jwtToken)
-	req.Header.Set("apns-topic", cfg.Topic)
-	req.Header.Set("apns-push-type", "alert")
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return false, fmt.Sprintf("APNs request failed: %v", RedactLogText(err.Error()))
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return true, fmt.Sprintf("APNs test notification delivered (%s).", cfg.Environment)
-	}
-	reason := strings.TrimSpace(string(body))
-	if reason == "" {
-		reason = http.StatusText(resp.StatusCode)
-	}
-	return false, fmt.Sprintf("APNs rejected test notification (HTTP %d): %s", resp.StatusCode, RedactLogText(reason))
 }
 
 func validateAPNsRequest(req UpdateAPNsRequest) (teamID, keyID, topic, env string, err error) {

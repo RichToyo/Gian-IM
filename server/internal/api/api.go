@@ -106,6 +106,10 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/members/{id}", authed(s.handleGetMember))
 	mux.Handle("PATCH /v1/members/me", authed(s.handleUpdateProfile))
 
+	// 4b. Device APNs Push Token Registration
+	mux.Handle("POST /v1/devices/push-token", authed(s.handleUpsertPushToken))
+	mux.Handle("DELETE /v1/devices/push-token", authed(s.handleDeletePushToken))
+
 	// 5-6. Hosted Bot Lifecycle
 	mux.Handle("POST /v1/bots", authedIdemp(s.handleOnboardBot))
 	mux.Handle("PATCH /v1/bots/{botId}", authed(s.handleUpdateBot))
@@ -259,6 +263,10 @@ func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
 			companyID = id
 		}
 	}
+	res.Member.Online = s.memberOnline(res.Member)
+	for i := range hostedBots {
+		hostedBots[i].Online = s.memberOnline(hostedBots[i])
+	}
 	WriteJSON(w, http.StatusOK, map[string]any{
 		"company_id":  companyID,
 		"member":      res.Member,
@@ -266,6 +274,16 @@ func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
 		"hosted_bots": hostedBots,
 		"latest_seq":  res.LatestSeq,
 	})
+}
+
+func (s *Server) memberOnline(m model.Member) bool {
+	if s.hub == nil || m.Status != model.MemberStatusActive {
+		return false
+	}
+	if m.Kind == model.MemberKindBot {
+		return m.HostDeviceID != nil && *m.HostDeviceID != "" && s.hub.IsDeviceConnected(*m.HostDeviceID)
+	}
+	return s.hub.IsMemberConnected(m.ID)
 }
 
 // --- 6.4 GET /v1/members ---
@@ -305,6 +323,9 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 	if !parseBoolQuery(q.Get("include_avatars")) {
 		members = model.StripMembersInlineAvatars(members, model.DefaultMaxInlineDataURLBytes)
 	}
+	for i := range members {
+		members[i].Online = s.memberOnline(members[i])
+	}
 	WriteJSON(w, http.StatusOK, map[string]any{"members": members})
 }
 
@@ -325,7 +346,69 @@ func (s *Server) handleGetMember(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err)
 		return
 	}
+	member.Online = s.memberOnline(*member)
 	WriteJSON(w, http.StatusOK, map[string]any{"member": member})
+}
+
+// --- 6.4c POST/DELETE /v1/devices/push-token ---
+
+type upsertPushTokenRequest struct {
+	Token       string `json:"token"`
+	Environment string `json:"environment,omitempty"`
+	BundleID    string `json:"bundle_id,omitempty"`
+}
+
+func (s *Server) handleUpsertPushToken(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req upsertPushTokenRequest
+	if err := decodeStrictJSON(r.Body, &req); err != nil {
+		WriteError(w, err)
+		return
+	}
+	normalizedToken, err := model.ValidatePushToken(req.Token)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	env := strings.ToLower(strings.TrimSpace(req.Environment))
+	if env == "" {
+		env = "production"
+	}
+	if env != "sandbox" && env != "production" {
+		WriteError(w, model.NewError(model.CodeInvalidArgument, "environment must be 'sandbox' or 'production'."))
+		return
+	}
+	bundleID := strings.TrimSpace(req.BundleID)
+	if len(bundleID) > 255 {
+		WriteError(w, model.NewError(model.CodeInvalidArgument, "bundle_id must be at most 255 characters."))
+		return
+	}
+	platform := string(p.Device.Platform)
+	if platform == "" || platform == string(model.DevicePlatformUnknown) {
+		platform = string(model.DevicePlatformIOS)
+	}
+	if err := s.store.UpsertDevicePushToken(r.Context(), model.DevicePushToken{
+		DeviceID:    p.Device.ID,
+		MemberID:    p.Member.ID,
+		Platform:    platform,
+		Token:       normalizedToken,
+		Environment: env,
+		BundleID:    bundleID,
+		UpdatedAt:   model.Now(),
+	}); err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleDeletePushToken(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	if err := s.store.DeleteDevicePushTokens(r.Context(), p.Device.ID); err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) getMemberByID(ctx context.Context, memberID string) (*model.Member, error) {

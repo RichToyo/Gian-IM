@@ -23,10 +23,14 @@ func (t *transaction) RemoveMember(id, member string) error {
 }
 
 func (t *transaction) InsertMessage(m c.Message) error {
+	m.ReplyCount = 0
+	m.LastReplyAt = nil
 	return t.write(m, "INSERT INTO messages VALUES(?,?,?,?,?,NULLIF(?,''),?,?)", m.ID, m.ConversationID, m.Sender.ID, m.ClientMsgID, m.Seq, m.RootID, m.AlsoSend)
 }
 
 func (t *transaction) UpdateMessage(m c.Message) error {
+	m.ReplyCount = 0
+	m.LastReplyAt = nil
 	return t.write(m, "UPDATE messages SET data=?3 WHERE conv=?1 AND id=?2", m.ConversationID, m.ID)
 }
 

@@ -1239,6 +1239,7 @@ func (s *messagingServer) enrichWebMembers(ctx context.Context, members []model.
 			}
 			item.LastActiveAt = webTimePtr(maxLastSeen)
 		}
+		item.Online = item.Presence == "online"
 		out = append(out, item)
 	}
 	return out

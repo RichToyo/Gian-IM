@@ -595,4 +595,72 @@ func Run(t *testing.T, newStore func(*testing.T) store.Store) {
 		wantCode(t, err, c.Conflict)
 		f.events(c.AskUpdated, c.AskUpdated, c.AskUpdated, c.AskUpdated, c.AskUpdated)
 	})
+
+	t.Run("thread root reply_count and last_reply_at", func(t *testing.T) {
+		f := setup(t)
+		ctx := t.Context()
+
+		rootA := f.send("root-a", "", false)
+		rootB := f.send("root-b", "", false)
+
+		// Initially zero replies and nil last_reply_at.
+		main0, err := f.ListMessages(ctx, f.id, "")
+		check(t, err)
+		if len(main0) != 2 || main0[0].ReplyCount != 0 || main0[0].LastReplyAt != nil || main0[1].ReplyCount != 0 || main0[1].LastReplyAt != nil {
+			t.Fatalf("expected zero initial reply summary: %+v", main0)
+		}
+
+		// Add two replies to rootA (one normal, one also_send) and one reply to rootB.
+		time.Sleep(2 * time.Millisecond)
+		r1 := f.send("a-reply-1", rootA.ID, false)
+		time.Sleep(2 * time.Millisecond)
+		r2 := f.send("a-reply-2", rootA.ID, true)
+		time.Sleep(2 * time.Millisecond)
+		rb1 := f.send("b-reply-1", rootB.ID, false)
+
+		main1, err := f.ListMessages(ctx, f.id, "")
+		check(t, err)
+		byID := make(map[string]c.Message, len(main1))
+		for _, m := range main1 {
+			byID[m.ID] = m
+		}
+		if byID[rootA.ID].ReplyCount != 2 || byID[rootA.ID].LastReplyAt == nil || !byID[rootA.ID].LastReplyAt.Equal(r2.CreatedAt) {
+			t.Fatalf("rootA summary mismatch: got count=%d last=%v want count=2 last=%v", byID[rootA.ID].ReplyCount, byID[rootA.ID].LastReplyAt, r2.CreatedAt)
+		}
+		if byID[rootB.ID].ReplyCount != 1 || byID[rootB.ID].LastReplyAt == nil || !byID[rootB.ID].LastReplyAt.Equal(rb1.CreatedAt) {
+			t.Fatalf("rootB summary mismatch: got count=%d last=%v want count=1 last=%v", byID[rootB.ID].ReplyCount, byID[rootB.ID].LastReplyAt, rb1.CreatedAt)
+		}
+		// Non-root (also_send) message must not have a reply summary.
+		if byID[r2.ID].ReplyCount != 0 || byID[r2.ID].LastReplyAt != nil {
+			t.Fatalf("also_send reply should not have reply summary: %+v", byID[r2.ID])
+		}
+
+		// GetMessage on root also populates reply_count and last_reply_at.
+		gotRootA := f.message(rootA.ID)
+		if gotRootA.ReplyCount != 2 || gotRootA.LastReplyAt == nil || !gotRootA.LastReplyAt.Equal(r2.CreatedAt) {
+			t.Fatalf("GetMessage(rootA) mismatch: %+v", gotRootA)
+		}
+
+		// Editing rootA does not freeze stale reply_count when replies are later deleted.
+		check(t, f.EditMessage(ctx, c.EditMessageCmd{Actor: owner, ConversationID: f.id, MessageID: rootA.ID, Body: "root-a-edited", OpID: "edit-root-a"}))
+
+		// Delete the latest reply r2 -> count drops to 1 and last_reply_at falls back to r1.
+		check(t, f.DeleteMessage(ctx, c.DeleteMessageCmd{Actor: owner, ConversationID: f.id, MessageID: r2.ID, OpID: "del-r2"}))
+		gotRootA = f.message(rootA.ID)
+		if gotRootA.ReplyCount != 1 || gotRootA.LastReplyAt == nil || !gotRootA.LastReplyAt.Equal(r1.CreatedAt) {
+			t.Fatalf("after deleting r2: got count=%d last=%v want count=1 last=%v", gotRootA.ReplyCount, gotRootA.LastReplyAt, r1.CreatedAt)
+		}
+
+		// Delete remaining reply r1 -> count drops to 0 and last_reply_at becomes nil.
+		check(t, f.DeleteMessage(ctx, c.DeleteMessageCmd{Actor: owner, ConversationID: f.id, MessageID: r1.ID, OpID: "del-r1"}))
+		main2, err := f.ListMessages(ctx, f.id, "")
+		check(t, err)
+		for _, m := range main2 {
+			if m.ID == rootA.ID {
+				if m.ReplyCount != 0 || m.LastReplyAt != nil {
+					t.Fatalf("after deleting all replies on rootA: got count=%d last=%v want 0/nil", m.ReplyCount, m.LastReplyAt)
+				}
+			}
+		}
+	})
 }

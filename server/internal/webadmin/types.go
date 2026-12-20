@@ -7,6 +7,9 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/RichToyo/Gian-IM/server/internal/model"
+	"github.com/RichToyo/Gian-IM/server/internal/push"
 )
 
 const (
@@ -531,11 +534,15 @@ type Deps struct {
 	StartedAt       time.Time
 	WSStats         func() WSConnections
 	Limits          ServerLimits
-	LogBuffer       *LogBuffer
-	EncryptionKey   []byte
-	APNsHTTPClient  *http.Client
-	LookupPushToken func(ctx context.Context, companyID, deviceID string) (string, error)
-	AttachmentRoot  string
-	BackupDir       string
-	BackupRetention int
+	LogBuffer        *LogBuffer
+	EncryptionKey    []byte
+	APNsHTTPClient   *http.Client
+	APNsSender       *push.Sender
+	LookupPushToken  func(ctx context.Context, companyID, deviceID string) (string, error)
+	LookupPushTokens func(ctx context.Context, companyID, deviceID string) ([]model.DevicePushToken, error)
+	PrunePushToken   func(ctx context.Context, token string) error
+	OnDeviceRevoked  func(ctx context.Context, deviceID string)
+	AttachmentRoot   string
+	BackupDir        string
+	BackupRetention  int
 }

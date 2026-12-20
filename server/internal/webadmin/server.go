@@ -21,6 +21,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/RichToyo/Gian-IM/server/internal/id"
+	"github.com/RichToyo/Gian-IM/server/internal/model"
+	"github.com/RichToyo/Gian-IM/server/internal/push"
 )
 
 type Server struct {
@@ -242,7 +244,13 @@ func (s *Server) route(r *http.Request, identity Identity) (int, any, error) {
 	}
 	if len(parts) == 3 && parts[0] == "devices" && parts[2] == "revoke" && method == http.MethodPost {
 		return s.mutate(r, identity, "device.revoked", "device", parts[1], nil, func() (any, error) {
-			return EmptyResponse{OK: true}, s.deps.Backend.RevokeDevice(r.Context(), identity.CompanyID, parts[1])
+			if err := s.deps.Backend.RevokeDevice(r.Context(), identity.CompanyID, parts[1]); err != nil {
+				return nil, err
+			}
+			if s.deps.OnDeviceRevoked != nil {
+				s.deps.OnDeviceRevoked(r.Context(), parts[1])
+			}
+			return EmptyResponse{OK: true}, nil
 		})
 	}
 	if len(parts) == 3 && parts[0] == "sessions" && parts[2] == "revoke" && method == http.MethodPost {
@@ -862,30 +870,85 @@ func (s *Server) handleTestAPNs(r *http.Request, identity Identity) (int, any, e
 				Detail: "Failed to sign APNs JWT token: " + err.Error(),
 			}, nil
 		}
-		var pushToken string
-		if s.deps.LookupPushToken != nil {
-			token, lookupErr := s.deps.LookupPushToken(r.Context(), identity.CompanyID, deviceID)
-			if lookupErr == nil {
-				pushToken = strings.TrimSpace(token)
+
+		var target *model.DevicePushToken
+		if s.deps.LookupPushTokens != nil {
+			tokens, lookupErr := s.deps.LookupPushTokens(r.Context(), identity.CompanyID, deviceID)
+			if lookupErr == nil && len(tokens) > 0 {
+				chosen := tokens[0]
+				for _, t := range tokens {
+					if strings.EqualFold(t.Environment, cfg.Environment) {
+						chosen = t
+						break
+					}
+				}
+				target = &chosen
 			}
 		}
-		if pushToken == "" {
+		if target == nil && s.deps.LookupPushToken != nil {
+			token, lookupErr := s.deps.LookupPushToken(r.Context(), identity.CompanyID, deviceID)
+			if lookupErr == nil && strings.TrimSpace(token) != "" {
+				target = &model.DevicePushToken{
+					DeviceID:    deviceID,
+					Token:       strings.TrimSpace(token),
+					Environment: cfg.Environment,
+					BundleID:    cfg.Topic,
+				}
+			}
+		}
+		if target == nil {
 			return TestAPNsResponse{
 				OK:     true,
 				Detail: "APNs credentials and P-256 signing verified; no iOS push tokens registered yet",
 			}, nil
 		}
-		ok, detail := sendAPNsTestNotification(r.Context(), s.deps.APNsHTTPClient, cfg, jwtToken, pushToken)
+
+		sender := s.deps.APNsSender
+		if sender == nil {
+			sender = push.NewSender(push.SenderOptions{
+				HTTPClient:    s.deps.APNsHTTPClient,
+				EncryptionKey: s.deps.EncryptionKey,
+				Now:           s.now,
+			})
+		}
+		env := strings.ToLower(strings.TrimSpace(target.Environment))
+		if env != push.EnvSandbox && env != push.EnvProduction {
+			env = cfg.Environment
+		}
+		topic := strings.TrimSpace(cfg.Topic)
+		if topic == "" {
+			topic = strings.TrimSpace(target.BundleID)
+		}
+		testPayload := push.APNsPayload{
+			APS: push.APNsAPS{
+				Alert: push.APNsAlert{
+					Title: "Gian-IM",
+					Body:  "APNs test notification",
+				},
+				Sound:          "default",
+				MutableContent: 1,
+			},
+			Gian: push.GianPushData{
+				SenderID: identity.MemberID,
+			},
+		}
+		res := sender.SendWithJWT(r.Context(), jwtToken, target.Token, env, topic, testPayload)
+		if res.InvalidToken && s.deps.PrunePushToken != nil {
+			_ = s.deps.PrunePushToken(r.Context(), target.Token)
+		}
 		status := "failed"
-		if ok {
+		if res.OK {
 			status = "sent"
 		}
 		var devPtr *string
-		if deviceID != "" {
+		if target.DeviceID != "" {
+			idCopy := target.DeviceID
+			devPtr = &idCopy
+		} else if deviceID != "" {
 			devPtr = &deviceID
 		}
-		_ = s.deps.Backend.RecordAPNsDelivery(r.Context(), identity.CompanyID, devPtr, status, detail, s.now())
-		return TestAPNsResponse{OK: ok, Detail: detail}, nil
+		_ = s.deps.Backend.RecordAPNsDelivery(r.Context(), identity.CompanyID, devPtr, status, res.Detail, s.now())
+		return TestAPNsResponse{OK: res.OK, Detail: res.Detail}, nil
 	})
 }
 
