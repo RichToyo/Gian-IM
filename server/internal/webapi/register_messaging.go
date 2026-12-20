@@ -277,6 +277,9 @@ func (s *messagingServer) updateProfile(w http.ResponseWriter, r *http.Request) 
 		s.writeStoreError(w, err)
 		return
 	}
+	if s.deps.Avatars != nil && updated != nil {
+		_, _, _ = s.deps.Avatars.SyncFromMetadata(updated.ID, updated.Metadata)
+	}
 	if s.deps.DB != nil && (req.DisplayName.Set || req.Handle.Set) {
 		_, _ = s.deps.DB.ExecContext(r.Context(), "UPDATE web_identities SET display_name = ?, handle = ? WHERE member_id = ?", updated.DisplayName, updated.Handle, memberID)
 	}

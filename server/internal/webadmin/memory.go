@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/RichToyo/Gian-IM/server/internal/avatar"
 )
 
 var testConvNamePattern = regexp.MustCompile(`(?i)^(test|tmp|sandbox)[-_\s]`)
@@ -54,6 +56,8 @@ type MemoryBackend struct {
 	DBHealth          *DBStatus
 	Audit             map[string][]AuditEvent
 	Settings          map[string]Settings
+	AvatarMetadata    map[string]json.RawMessage
+	Avatars           *avatar.Store
 	IsDeviceConnected func(string) bool
 }
 
@@ -71,7 +75,16 @@ func NewMemoryBackend() *MemoryBackend {
 		AttachmentRefs:    map[string]map[string]string{},
 		Audit:             map[string][]AuditEvent{},
 		Settings:          map[string]Settings{},
+		AvatarMetadata:    map[string]json.RawMessage{},
 	}
+}
+
+func (m *MemoryBackend) hasInlineAvatarLocked(memberID string) bool {
+	if m.AvatarMetadata == nil {
+		return false
+	}
+	dataURL, isLetter := avatar.ExtractLookDataURL(m.AvatarMetadata[memberID])
+	return !isLetter && dataURL != ""
 }
 
 func (m *MemoryBackend) ListMembers(_ context.Context, companyID string, filter ListMembersFilter) ([]AdminMember, *string, error) {
@@ -93,6 +106,7 @@ func (m *MemoryBackend) ListMembers(_ context.Context, companyID string, filter 
 		if filter.Status != "" && item.Member.Status != filter.Status {
 			continue
 		}
+		item.Member.AvatarURL = resolveAdminAvatarURL(item.Member.ID, item.Member.AvatarURL, m.hasInlineAvatarLocked(item.Member.ID), m.Avatars)
 		items = append(items, item)
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Member.ID < items[j].Member.ID })
@@ -159,7 +173,32 @@ func (m *MemoryBackend) RevokeDevice(_ context.Context, companyID, deviceID stri
 func (m *MemoryBackend) GetMember(_ context.Context, companyID, memberID string) (Member, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.getMemberLocked(companyID, memberID)
+	member, err := m.getMemberLocked(companyID, memberID)
+	if err != nil {
+		return Member{}, err
+	}
+	member.AvatarURL = resolveAdminAvatarURL(member.ID, member.AvatarURL, m.hasInlineAvatarLocked(member.ID), m.Avatars)
+	return member, nil
+}
+
+func (m *MemoryBackend) GetMemberAvatarSource(_ context.Context, companyID, memberID string) (MemberAvatarSource, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	member, err := m.getMemberLocked(companyID, memberID)
+	if err != nil {
+		return MemberAvatarSource{}, err
+	}
+	var meta json.RawMessage
+	if m.AvatarMetadata != nil {
+		if raw, ok := m.AvatarMetadata[member.ID]; ok {
+			meta = append(json.RawMessage(nil), raw...)
+		}
+	}
+	return MemberAvatarSource{
+		MemberID:  member.ID,
+		AvatarURL: member.AvatarURL,
+		Metadata:  meta,
+	}, nil
 }
 
 func (m *MemoryBackend) getMemberLocked(companyID, memberID string) (Member, error) {
@@ -540,6 +579,7 @@ func (m *MemoryBackend) ListBots(_ context.Context, companyID string) ([]Bot, er
 			bots[i].Presence = presence
 			bots[i].Member.Presence = presence
 		}
+		bots[i].Member.AvatarURL = resolveAdminAvatarURL(bots[i].Member.ID, bots[i].Member.AvatarURL, m.hasInlineAvatarLocked(bots[i].Member.ID), m.Avatars)
 	}
 	return bots, nil
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/RichToyo/Gian-IM/server/internal/api"
 	"github.com/RichToyo/Gian-IM/server/internal/asks"
 	"github.com/RichToyo/Gian-IM/server/internal/auth"
+	"github.com/RichToyo/Gian-IM/server/internal/avatar"
 	"github.com/RichToyo/Gian-IM/server/internal/config"
 	"github.com/RichToyo/Gian-IM/server/internal/id"
 	"github.com/RichToyo/Gian-IM/server/internal/model"
@@ -54,9 +55,14 @@ func registerRemoteWeb(ctx context.Context, mux *http.ServeMux, apiSrv *api.Serv
 		publishEvent = hub.Publish
 		isDeviceConnected = hub.IsDeviceConnected
 	}
+	avatarStore := avatar.NewStore(filepath.Join(cfg.AttachmentRoot, "avatars"))
+	if apiSrv != nil {
+		apiSrv.SetAvatarStore(avatarStore)
+	}
 	adminBackend := webadmin.NewSQLBackend(conn)
 	adminBackend.MySQLDSN = cfg.MySQLDSN
 	adminBackend.IsDeviceConnected = isDeviceConnected
+	adminBackend.Avatars = avatarStore
 	webHandler.SetAuditLogger(func(ctx context.Context, companyID, actorID, action, targetType, targetID, result, ip, userAgent string, changes map[string]any) {
 		_ = adminBackend.AppendAudit(ctx, webadmin.AuditEntry{
 			ID:         id.NewULID(),
@@ -165,6 +171,7 @@ func registerRemoteWeb(ctx context.Context, mux *http.ServeMux, apiSrv *api.Serv
 		Backend:   adminBackend,
 		Sessions:  &sqlSessionService{db: conn},
 		Logos:     newFileLogoStore(filepath.Join(cfg.AttachmentRoot, "logos")),
+		Avatars:   avatarStore,
 		Version:   buildVersion,
 		Commit:    buildCommit,
 		StartedAt: startedAt,
@@ -237,6 +244,7 @@ func registerRemoteWeb(ctx context.Context, mux *http.ServeMux, apiSrv *api.Serv
 		WebAuth:           webHandler,
 		Store:             st,
 		DB:                conn,
+		Avatars:           avatarStore,
 		WebAuthMiddleware: webHandler.Middleware,
 		MemberIDFromContext: func(ctx context.Context) (string, bool) {
 			authContext, ok := webauth.FromContext(ctx)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/RichToyo/Gian-IM/server/internal/avatar"
 	"github.com/RichToyo/Gian-IM/server/internal/model"
 	"github.com/RichToyo/Gian-IM/server/internal/reactions"
 	"github.com/RichToyo/Gian-IM/server/internal/store"
@@ -23,6 +24,7 @@ type Deps struct {
 	IsDeviceConnected    func(string) bool
 	Reactions            *reactions.Service
 	AttachmentRoot       string
+	Avatars              *avatar.Store
 	MaxAttachmentBytes   func(context.Context) int64
 	WebSenderDeviceID    func(context.Context, string) (string, error)
 }

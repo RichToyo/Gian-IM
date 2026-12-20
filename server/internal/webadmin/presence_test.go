@@ -28,10 +28,10 @@ func (c *presenceStubConn) Begin() (driver.Tx, error)           { return nil, dr
 func (c *presenceStubConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	if strings.Contains(query, "FROM company_member_roles r JOIN members m") {
 		return &presenceStubRows{
-			cols: []string{"id", "handle", "display_name", "avatar_url", "status", "owner_member_id", "host_device_id", "host_label", "last_seen_at", "allowed", "pending", "metadata"},
+			cols: []string{"id", "handle", "display_name", "avatar_url", "status", "owner_member_id", "host_device_id", "host_label", "last_seen_at", "allowed", "pending", "dm_visibility", "has_inline_avatar"},
 			data: [][]driver.Value{
-				{"bot-2", "pa-2", "PA Two", nil, "active", "owner-1", "dev-offline", "MacBook", nil, true, false, `{"dm_visibility":"public","look":{"kind":"letter"}}`},
-				{"bot-1", "pa-1", "PA One", nil, "active", "owner-1", "dev-online", "Mac mini", c.lastSeen, false, false, nil},
+				{"bot-2", "pa-2", "PA Two", nil, "active", "owner-1", "dev-offline", "MacBook", nil, true, false, `{"dm_visibility":"public","look":{"kind":"letter"}}`, false},
+				{"bot-1", "pa-1", "PA One", nil, "active", "owner-1", "dev-online", "Mac mini", c.lastSeen, false, false, nil, true},
 			},
 		}, nil
 	}

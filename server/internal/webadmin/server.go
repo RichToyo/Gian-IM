@@ -14,12 +14,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/RichToyo/Gian-IM/server/internal/avatar"
 	"github.com/RichToyo/Gian-IM/server/internal/id"
 	"github.com/RichToyo/Gian-IM/server/internal/model"
 	"github.com/RichToyo/Gian-IM/server/internal/push"
@@ -152,12 +154,83 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && s.tryServeMemberAvatar(w, r, identity) {
+		return
+	}
 	status, response, err := s.route(r, identity)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	writeJSON(w, status, response)
+}
+
+func (s *Server) avatarStore() *avatar.Store {
+	if s.deps.Avatars != nil {
+		return s.deps.Avatars
+	}
+	if strings.TrimSpace(s.deps.AttachmentRoot) != "" {
+		return avatar.NewStore(filepath.Join(s.deps.AttachmentRoot, "avatars"))
+	}
+	return nil
+}
+
+func (s *Server) tryServeMemberAvatar(w http.ResponseWriter, r *http.Request, identity Identity) bool {
+	trimmed := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/web/admin"), "/")
+	if !strings.HasPrefix(trimmed, "members/") || !strings.HasSuffix(trimmed, "/avatar") {
+		return false
+	}
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 3 || parts[0] != "members" || parts[2] != "avatar" {
+		return false
+	}
+	safeID, err := avatar.SanitizeMemberID(parts[1])
+	if err != nil {
+		writeError(w, fail(http.StatusNotFound, "NOT_FOUND", "Avatar not found."))
+		return true
+	}
+	src, err := s.deps.Backend.GetMemberAvatarSource(r.Context(), identity.CompanyID, safeID)
+	if err != nil {
+		writeError(w, err)
+		return true
+	}
+	av, ok, err := s.avatarStore().EnsureFromSource(safeID, src.Metadata, src.AvatarURL)
+	if err != nil || !ok {
+		writeError(w, fail(http.StatusNotFound, "NOT_FOUND", "Avatar not found."))
+		return true
+	}
+	etag := `"` + av.ETag + `"`
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.Header().Set("ETag", etag)
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return true
+	}
+	w.Header().Set("Content-Type", av.ContentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(av.Data)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(av.Data)
+	}
+	return true
+}
+
+func etagMatches(headerValue, etag string) bool {
+	if strings.TrimSpace(headerValue) == "" {
+		return false
+	}
+	for _, part := range strings.Split(headerValue, ",") {
+		candidate := strings.TrimSpace(part)
+		if candidate == "*" {
+			return true
+		}
+		candidate = strings.TrimPrefix(candidate, "W/")
+		if candidate == etag {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) route(r *http.Request, identity Identity) (int, any, error) {

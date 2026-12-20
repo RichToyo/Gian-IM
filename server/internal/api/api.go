@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/RichToyo/Gian-IM/server/internal/auth"
+	"github.com/RichToyo/Gian-IM/server/internal/avatar"
 	"github.com/RichToyo/Gian-IM/server/internal/id"
 	"github.com/RichToyo/Gian-IM/server/internal/model"
 	"github.com/RichToyo/Gian-IM/server/internal/reactions"
@@ -38,6 +40,7 @@ type Options struct {
 	EnrollAdminInvite     AdminInviteEnroller
 	Reactions             *reactions.Service
 	CompanyResolver       CompanyResolver
+	Avatars               *avatar.Store
 }
 
 type Server struct {
@@ -50,6 +53,7 @@ type Server struct {
 	enrollAdminInvite AdminInviteEnroller
 	reactions         *reactions.Service
 	companyResolver   CompanyResolver
+	avatars           *avatar.Store
 }
 
 func NewServer(s store.Store, verifier *auth.Verifier, hub *ws.Hub, opts Options) *Server {
@@ -71,6 +75,20 @@ func NewServer(s store.Store, verifier *auth.Verifier, hub *ws.Hub, opts Options
 		enrollAdminInvite: opts.EnrollAdminInvite,
 		reactions:         opts.Reactions,
 		companyResolver:   opts.CompanyResolver,
+		avatars:           opts.Avatars,
+	}
+}
+
+func (s *Server) SetAvatarStore(st *avatar.Store) {
+	s.avatars = st
+}
+
+func (s *Server) syncAvatar(member *model.Member) {
+	if s.avatars == nil || member == nil {
+		return
+	}
+	if _, _, err := s.avatars.SyncFromMetadata(member.ID, member.Metadata); err != nil {
+		slog.Warn("sync member avatar to disk failed", "member_id", member.ID, "error", err)
 	}
 }
 
@@ -472,6 +490,7 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err)
 		return
 	}
+	s.syncAvatar(member)
 	if ev != nil && s.hub != nil {
 		s.hub.Publish(r.Context(), *ev)
 	}
@@ -547,6 +566,7 @@ func (s *Server) handleOnboardBot(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err)
 		return
 	}
+	s.syncAvatar(bot)
 	if ev != nil && s.hub != nil {
 		s.hub.Publish(r.Context(), *ev)
 	}
@@ -628,6 +648,7 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err)
 		return
 	}
+	s.syncAvatar(bot)
 	if ev != nil && s.hub != nil {
 		s.hub.Publish(r.Context(), *ev)
 	}

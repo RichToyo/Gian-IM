@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	c "github.com/RichToyo/Gian-IM/pkg/contract"
+	"github.com/RichToyo/Gian-IM/server/internal/avatar"
 	"github.com/RichToyo/Gian-IM/server/internal/id"
 	"github.com/go-sql-driver/mysql"
 )
@@ -24,6 +25,25 @@ type SQLBackend struct {
 	MySQLDSN          string
 	Now               func() time.Time
 	IsDeviceConnected func(string) bool
+	Avatars           *avatar.Store
+}
+
+func resolveAdminAvatarURL(memberID string, stored *string, hasInlineAvatar bool, avatars *avatar.Store) *string {
+	if stored != nil {
+		trimmed := strings.TrimSpace(*stored)
+		if trimmed != "" {
+			if strings.HasPrefix(trimmed, "https://") || strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "/") {
+				return &trimmed
+			}
+			u := avatar.AdminAvatarPath(memberID)
+			return &u
+		}
+	}
+	if hasInlineAvatar || (avatars != nil && avatars.Has(memberID)) {
+		u := avatar.AdminAvatarPath(memberID)
+		return &u
+	}
+	return nil
 }
 
 func NewSQLBackend(db *sql.DB) *SQLBackend {
@@ -68,7 +88,8 @@ func (s *SQLBackend) ListMembers(ctx context.Context, companyID string, filter L
 		(SELECT COUNT(*) FROM trusted_devices d WHERE d.member_id=m.id AND d.status='active'),
 		(SELECT COUNT(*) FROM web_sessions ws JOIN web_identities wi2 ON wi2.id=ws.identity_id WHERE wi2.company_id=r.company_id AND wi2.member_id=m.id AND ws.revoked_at IS NULL AND ws.expires_at>? AND ws.absolute_expires_at>?),
 		(SELECT MAX(d.last_seen_at) FROM trusted_devices d WHERE d.member_id=m.id),
-		(SELECT MAX(ws.last_active_at) FROM web_sessions ws JOIN web_identities wi3 ON wi3.id=ws.identity_id WHERE wi3.company_id=r.company_id AND wi3.member_id=m.id)
+		(SELECT MAX(ws.last_active_at) FROM web_sessions ws JOIN web_identities wi3 ON wi3.id=ws.identity_id WHERE wi3.company_id=r.company_id AND wi3.member_id=m.id),
+		COALESCE(JSON_CONTAINS_PATH(m.metadata, 'one', '$.look.dataUrl') = 1 AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(m.metadata, '$.look.kind')), 'image') != 'letter', 0)
 		FROM company_member_roles r JOIN members m ON m.id=r.member_id
 		LEFT JOIN web_identities wi ON wi.company_id=r.company_id AND wi.member_id=m.id
 		WHERE `+strings.Join(where, " AND ")+` ORDER BY m.id LIMIT ? OFFSET ?`, queryArgs...)
@@ -79,12 +100,13 @@ func (s *SQLBackend) ListMembers(ctx context.Context, companyID string, filter L
 	items := []AdminMember{}
 	for rows.Next() {
 		var item AdminMember
-		var avatar, role sql.NullString
+		var avatarVal, role sql.NullString
 		var maxDeviceSeen, maxSessionActive sql.NullTime
-		if err := rows.Scan(&item.Member.ID, &item.Member.Kind, &item.Member.Handle, &item.Member.DisplayName, &avatar, &role, &item.Member.Status, &item.DeviceCount, &item.SessionCount, &maxDeviceSeen, &maxSessionActive); err != nil {
+		var hasInlineAvatar bool
+		if err := rows.Scan(&item.Member.ID, &item.Member.Kind, &item.Member.Handle, &item.Member.DisplayName, &avatarVal, &role, &item.Member.Status, &item.DeviceCount, &item.SessionCount, &maxDeviceSeen, &maxSessionActive, &hasInlineAvatar); err != nil {
 			return nil, nil, err
 		}
-		item.Member.AvatarURL = nullStringPointer(avatar)
+		item.Member.AvatarURL = resolveAdminAvatarURL(item.Member.ID, nullStringPointer(avatarVal), hasInlineAvatar, s.Avatars)
 		item.Member.Role = nullStringPointer(role)
 		item.Member.LastActiveAt = maxNullTimePointer(maxDeviceSeen, maxSessionActive)
 		items = append(items, item)
@@ -190,8 +212,10 @@ func (s *SQLBackend) RevokeDevice(ctx context.Context, companyID, deviceID strin
 
 func (s *SQLBackend) GetMember(ctx context.Context, companyID, memberID string) (Member, error) {
 	var member Member
-	var avatar, role sql.NullString
-	err := s.DB.QueryRowContext(ctx, `SELECT m.id,m.kind,m.handle,m.display_name,m.avatar_url,LOWER(COALESCE(r.role, wi.role)),m.status
+	var avatarVal, role sql.NullString
+	var hasInlineAvatar bool
+	err := s.DB.QueryRowContext(ctx, `SELECT m.id,m.kind,m.handle,m.display_name,m.avatar_url,LOWER(COALESCE(r.role, wi.role)),m.status,
+		COALESCE(JSON_CONTAINS_PATH(m.metadata, 'one', '$.look.dataUrl') = 1 AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(m.metadata, '$.look.kind')), 'image') != 'letter', 0)
 		FROM members m
 		LEFT JOIN company_member_roles r ON r.member_id=m.id AND r.company_id=?
 		LEFT JOIN web_identities wi ON wi.company_id=? AND wi.member_id=m.id
@@ -202,16 +226,43 @@ func (s *SQLBackend) GetMember(ctx context.Context, companyID, memberID string) 
 				WHERE ro.company_id=? AND ro.member_id=m.owner_member_id
 			))
 		)`, companyID, companyID, memberID, companyID).
-		Scan(&member.ID, &member.Kind, &member.Handle, &member.DisplayName, &avatar, &role, &member.Status)
+		Scan(&member.ID, &member.Kind, &member.Handle, &member.DisplayName, &avatarVal, &role, &member.Status, &hasInlineAvatar)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Member{}, ErrNotFound
 	}
 	if err != nil {
 		return Member{}, err
 	}
-	member.AvatarURL = nullStringPointer(avatar)
+	member.AvatarURL = resolveAdminAvatarURL(member.ID, nullStringPointer(avatarVal), hasInlineAvatar, s.Avatars)
 	member.Role = nullStringPointer(role)
 	return member, nil
+}
+
+func (s *SQLBackend) GetMemberAvatarSource(ctx context.Context, companyID, memberID string) (MemberAvatarSource, error) {
+	var src MemberAvatarSource
+	var avatarVal sql.NullString
+	var rawMeta []byte
+	err := s.DB.QueryRowContext(ctx, `SELECT m.id,m.avatar_url,m.metadata
+		FROM members m
+		LEFT JOIN company_member_roles r ON r.member_id=m.id AND r.company_id=?
+		WHERE m.id=? AND (
+			r.member_id IS NOT NULL
+			OR (m.kind='bot' AND EXISTS (
+				SELECT 1 FROM company_member_roles ro
+				WHERE ro.company_id=? AND ro.member_id=m.owner_member_id
+			))
+		)`, companyID, memberID, companyID).Scan(&src.MemberID, &avatarVal, &rawMeta)
+	if errors.Is(err, sql.ErrNoRows) {
+		return MemberAvatarSource{}, ErrNotFound
+	}
+	if err != nil {
+		return MemberAvatarSource{}, err
+	}
+	src.AvatarURL = nullStringPointer(avatarVal)
+	if len(rawMeta) > 0 {
+		src.Metadata = json.RawMessage(rawMeta)
+	}
+	return src, nil
 }
 
 func (s *SQLBackend) OffboardMember(ctx context.Context, companyID, actorID, memberID string) error {
@@ -1115,7 +1166,8 @@ func (s *SQLBackend) botConversationCounts(ctx context.Context, companyID string
 
 func (s *SQLBackend) ListBots(ctx context.Context, companyID string) ([]Bot, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT m.id,m.handle,m.display_name,m.avatar_url,m.status,m.owner_member_id,m.host_device_id,m.host_label,
-		d.last_seen_at,COALESCE(p.allowed,FALSE),COALESCE(p.pending,FALSE),COALESCE(JSON_UNQUOTE(JSON_EXTRACT(m.metadata, '$.dm_visibility')), '')
+		d.last_seen_at,COALESCE(p.allowed,FALSE),COALESCE(p.pending,FALSE),COALESCE(JSON_UNQUOTE(JSON_EXTRACT(m.metadata, '$.dm_visibility')), ''),
+		COALESCE(JSON_CONTAINS_PATH(m.metadata, 'one', '$.look.dataUrl') = 1 AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(m.metadata, '$.look.kind')), 'image') != 'letter', 0)
 		FROM company_member_roles r JOIN members m ON m.owner_member_id=r.member_id AND m.kind='bot'
 		LEFT JOIN trusted_devices d ON d.id=m.host_device_id
 		LEFT JOIN admin_bot_external_channels p ON p.company_id=r.company_id AND p.bot_id=m.id
@@ -1128,13 +1180,14 @@ func (s *SQLBackend) ListBots(ctx context.Context, companyID string) ([]Bot, err
 	items := []Bot{}
 	for rows.Next() {
 		var bot Bot
-		var avatar, owner, host, label, dmVisibility sql.NullString
+		var avatarVal, owner, host, label, dmVisibility sql.NullString
 		var lastSeen sql.NullTime
-		if err := rows.Scan(&bot.Member.ID, &bot.Member.Handle, &bot.Member.DisplayName, &avatar, &bot.Member.Status, &owner, &host, &label, &lastSeen, &bot.ExternalChannelsAllowed, &bot.ExternalChannelsPending, &dmVisibility); err != nil {
+		var hasInlineAvatar bool
+		if err := rows.Scan(&bot.Member.ID, &bot.Member.Handle, &bot.Member.DisplayName, &avatarVal, &bot.Member.Status, &owner, &host, &label, &lastSeen, &bot.ExternalChannelsAllowed, &bot.ExternalChannelsPending, &dmVisibility, &hasInlineAvatar); err != nil {
 			return nil, err
 		}
 		bot.Member.Kind = "bot"
-		bot.Member.AvatarURL = nullStringPointer(avatar)
+		bot.Member.AvatarURL = resolveAdminAvatarURL(bot.Member.ID, nullStringPointer(avatarVal), hasInlineAvatar, s.Avatars)
 		bot.OwnerMemberID = owner.String
 		bot.HostDeviceID = host.String
 		bot.HostLabel = label.String

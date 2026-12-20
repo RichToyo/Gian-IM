@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/RichToyo/Gian-IM/server/internal/avatar"
 	"github.com/RichToyo/Gian-IM/server/internal/model"
 	"github.com/RichToyo/Gian-IM/server/internal/push"
 )
@@ -458,12 +459,19 @@ var (
 	ErrValidation = errors.New("admin validation failed")
 )
 
+type MemberAvatarSource struct {
+	MemberID  string
+	AvatarURL *string
+	Metadata  json.RawMessage
+}
+
 type Backend interface {
 	ListMembers(context.Context, string, ListMembersFilter) ([]AdminMember, *string, error)
 	ListDevices(context.Context, string, string) ([]Device, error)
 	RenameDevice(context.Context, string, string, string) (Device, error)
 	RevokeDevice(context.Context, string, string) error
 	GetMember(context.Context, string, string) (Member, error)
+	GetMemberAvatarSource(context.Context, string, string) (MemberAvatarSource, error)
 	OffboardMember(context.Context, string, string, string) error
 
 	CreateInvite(context.Context, string, Invite, string) error
@@ -523,6 +531,7 @@ type Deps struct {
 	Backend         Backend
 	Sessions        SessionService
 	Logos           LogoStore
+	Avatars         *avatar.Store
 	Authenticate    AuthenticateFunc
 	CheckWrite      CheckWriteFunc
 	VerifyTOTP      VerifyTOTPFunc

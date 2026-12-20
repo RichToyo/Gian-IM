@@ -30,14 +30,14 @@ func (c *membersStubConn) QueryContext(_ context.Context, query string, args []d
 	}
 	if strings.Contains(query, "COUNT(*) FROM web_sessions") {
 		return &presenceStubRows{
-			cols: []string{"id", "kind", "handle", "display_name", "avatar_url", "role", "status", "device_count", "session_count", "max_device_seen", "max_session_active"},
+			cols: []string{"id", "kind", "handle", "display_name", "avatar_url", "role", "status", "device_count", "session_count", "max_device_seen", "max_session_active", "has_inline_avatar"},
 			data: c.d.rows,
 		}, nil
 	}
 	return &presenceStubRows{
-		cols: []string{"id", "kind", "handle", "display_name", "avatar_url", "role", "status"},
+		cols: []string{"id", "kind", "handle", "display_name", "avatar_url", "role", "status", "has_inline_avatar"},
 		data: [][]driver.Value{
-			{"owner-1", "human", "toyo", "Toyo", nil, "owner", "active"},
+			{"owner-1", "human", "toyo", "Toyo", nil, "owner", "active", true},
 		},
 	}, nil
 }
@@ -47,10 +47,10 @@ func TestSQLBackendListMembersRoleSessionsAndLastActive(t *testing.T) {
 	sessSeen := time.Date(2026, 12, 17, 11, 5, 0, 0, time.UTC)
 	drv := &membersStubDriver{
 		rows: [][]driver.Value{
-			{"owner-1", "human", "toyo", "Toyo", nil, "owner", "active", int64(2), int64(1), nil, sessSeen},
-			{"owner-2", "human", "alice", "Alice", nil, "member", "active", int64(1), int64(0), devSeen, nil},
-			{"owner-3", "human", "bob", "Bob", nil, "member", "active", int64(1), int64(2), devSeen, sessSeen},
-			{"owner-4", "human", "idle", "Idle", nil, "member", "active", int64(0), int64(0), nil, nil},
+			{"owner-1", "human", "toyo", "Toyo", nil, "owner", "active", int64(2), int64(1), nil, sessSeen, true},
+			{"owner-2", "human", "alice", "Alice", nil, "member", "active", int64(1), int64(0), devSeen, nil, false},
+			{"owner-3", "human", "bob", "Bob", nil, "member", "active", int64(1), int64(2), devSeen, sessSeen, false},
+			{"owner-4", "human", "idle", "Idle", nil, "member", "active", int64(0), int64(0), nil, nil, false},
 		},
 	}
 	sql.Register("webadmin_members_stub", drv)

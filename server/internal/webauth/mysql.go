@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/RichToyo/Gian-IM/server/internal/avatar"
 	"github.com/RichToyo/Gian-IM/server/internal/model"
 )
 
@@ -267,15 +268,15 @@ func getSetupTx(ctx context.Context, tx *sql.Tx, id string) (Setup, error) {
 	return scanSetup(tx.QueryRowContext(ctx, "SELECT id,kind,company_id,invite_id,identity_id,secret,payload,expires_at FROM web_setups WHERE id=? AND completed_at IS NULL FOR UPDATE", id))
 }
 
-const identitySelect = `SELECT i.id,i.company_id,i.member_id,i.role,COALESCE(i.identifier,''),COALESCE(i.normalized_identifier,''),i.email,i.display_name,i.handle,i.password_hash,COALESCE(i.totp_secret,''),COALESCE(i.totp_pending_secret,''),i.totp_last_step,i.must_rebind_totp,c.name,c.normalized_name,c.logo_url,c.allow_registration,m.avatar_url FROM web_identities i JOIN web_companies c ON c.id=i.company_id JOIN members m ON m.id=i.member_id AND m.status='active' `
+const identitySelect = `SELECT i.id,i.company_id,i.member_id,i.role,COALESCE(i.identifier,''),COALESCE(i.normalized_identifier,''),i.email,i.display_name,i.handle,i.password_hash,COALESCE(i.totp_secret,''),COALESCE(i.totp_pending_secret,''),i.totp_last_step,i.must_rebind_totp,c.name,c.normalized_name,c.logo_url,c.allow_registration,m.avatar_url,COALESCE(JSON_CONTAINS_PATH(m.metadata, 'one', '$.look.dataUrl'), 0) FROM web_identities i JOIN web_companies c ON c.id=i.company_id JOIN members m ON m.id=i.member_id AND m.status='active' `
 
 func scanIdentity(row interface{ Scan(...any) error }) (Identity, error) {
 	var id Identity
-	var email, logo, avatar sql.NullString
+	var email, logo, avatarVal sql.NullString
 	var normalizedCompany string
 	var last sql.NullInt64
-	var allow bool
-	err := row.Scan(&id.ID, &id.Company.ID, &id.MemberID, &id.Role, &id.Identifier, &id.NormalizedIdentifier, &email, &id.DisplayName, &id.Handle, &id.PasswordHash, &id.TOTPSecret, &id.TOTPPendingSecret, &last, &id.MustRebindTOTP, &id.Company.Name, &normalizedCompany, &logo, &allow, &avatar)
+	var allow, hasInlineAvatar bool
+	err := row.Scan(&id.ID, &id.Company.ID, &id.MemberID, &id.Role, &id.Identifier, &id.NormalizedIdentifier, &email, &id.DisplayName, &id.Handle, &id.PasswordHash, &id.TOTPSecret, &id.TOTPPendingSecret, &last, &id.MustRebindTOTP, &id.Company.Name, &normalizedCompany, &logo, &allow, &avatarVal, &hasInlineAvatar)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Identity{}, ErrInvalidCredentials
 	}
@@ -285,8 +286,28 @@ func scanIdentity(row interface{ Scan(...any) error }) (Identity, error) {
 	id.Email = nullString(email)
 	id.Company.LogoURL = nullString(logo)
 	id.Company.AllowRegistration = allow
-	id.AvatarURL = nullString(avatar)
+	id.AvatarURL = resolveIdentityAvatarURL(id.MemberID, id.Role, avatarVal, hasInlineAvatar)
 	return id, err
+}
+
+func resolveIdentityAvatarURL(memberID, role string, stored sql.NullString, hasInlineAvatar bool) *string {
+	if stored.Valid {
+		trimmed := strings.TrimSpace(stored.String)
+		if trimmed != "" {
+			if strings.HasPrefix(trimmed, "https://") || strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "/") {
+				return &trimmed
+			}
+			if strings.EqualFold(role, "owner") {
+				u := avatar.AdminAvatarPath(memberID)
+				return &u
+			}
+		}
+	}
+	if hasInlineAvatar && strings.EqualFold(role, "owner") {
+		u := avatar.AdminAvatarPath(memberID)
+		return &u
+	}
+	return nil
 }
 func nullString(v sql.NullString) *string {
 	if !v.Valid {
