@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -569,7 +570,7 @@ func (s *SQLBackend) scanV1Conversations(ctx context.Context, rows *sql.Rows, fl
 }
 
 func (s *SQLBackend) listV2Conversations(ctx context.Context, companyID, kind string, flags map[string]bool) ([]ConversationSummary, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT data FROM im_v2_conversations WHERE company=? ORDER BY id`, companyID)
+	rows, err := s.DB.QueryContext(ctx, `SELECT data FROM im_v2_conversations WHERE company=?`, companyID)
 	if err != nil {
 		if isTableMissingErr(err) {
 			return nil, nil
@@ -1046,16 +1047,23 @@ func (s *SQLBackend) RemoveChannelMember(ctx context.Context, companyID, channel
 	return channel, err
 }
 
-func extractDMVisibility(metadata sql.NullString) string {
-	if !metadata.Valid || strings.TrimSpace(metadata.String) == "" {
+func extractDMVisibility(raw sql.NullString) string {
+	if !raw.Valid {
 		return "private"
 	}
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(metadata.String), &obj); err != nil {
+	trimmed := strings.TrimSpace(raw.String)
+	if trimmed == "" {
 		return "private"
 	}
-	raw, _ := obj["dm_visibility"].(string)
-	return normalizeDMVisibility(raw)
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+			return "private"
+		}
+		val, _ := obj["dm_visibility"].(string)
+		return normalizeDMVisibility(val)
+	}
+	return normalizeDMVisibility(trimmed)
 }
 
 func (s *SQLBackend) botConversationCounts(ctx context.Context, companyID string) map[string]int {
@@ -1107,11 +1115,11 @@ func (s *SQLBackend) botConversationCounts(ctx context.Context, companyID string
 
 func (s *SQLBackend) ListBots(ctx context.Context, companyID string) ([]Bot, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT m.id,m.handle,m.display_name,m.avatar_url,m.status,m.owner_member_id,m.host_device_id,m.host_label,
-		d.last_seen_at,COALESCE(p.allowed,FALSE),COALESCE(p.pending,FALSE),m.metadata
+		d.last_seen_at,COALESCE(p.allowed,FALSE),COALESCE(p.pending,FALSE),COALESCE(JSON_UNQUOTE(JSON_EXTRACT(m.metadata, '$.dm_visibility')), '')
 		FROM company_member_roles r JOIN members m ON m.owner_member_id=r.member_id AND m.kind='bot'
 		LEFT JOIN trusted_devices d ON d.id=m.host_device_id
 		LEFT JOIN admin_bot_external_channels p ON p.company_id=r.company_id AND p.bot_id=m.id
-		WHERE r.company_id=? ORDER BY m.id`, companyID)
+		WHERE r.company_id=?`, companyID)
 	if err != nil {
 		return nil, err
 	}
@@ -1120,9 +1128,9 @@ func (s *SQLBackend) ListBots(ctx context.Context, companyID string) ([]Bot, err
 	items := []Bot{}
 	for rows.Next() {
 		var bot Bot
-		var avatar, owner, host, label, metadata sql.NullString
+		var avatar, owner, host, label, dmVisibility sql.NullString
 		var lastSeen sql.NullTime
-		if err := rows.Scan(&bot.Member.ID, &bot.Member.Handle, &bot.Member.DisplayName, &avatar, &bot.Member.Status, &owner, &host, &label, &lastSeen, &bot.ExternalChannelsAllowed, &bot.ExternalChannelsPending, &metadata); err != nil {
+		if err := rows.Scan(&bot.Member.ID, &bot.Member.Handle, &bot.Member.DisplayName, &avatar, &bot.Member.Status, &owner, &host, &label, &lastSeen, &bot.ExternalChannelsAllowed, &bot.ExternalChannelsPending, &dmVisibility); err != nil {
 			return nil, err
 		}
 		bot.Member.Kind = "bot"
@@ -1134,7 +1142,7 @@ func (s *SQLBackend) ListBots(ctx context.Context, companyID string) ([]Bot, err
 		bot.Member.HostLabel = nullStringPointer(label)
 		bot.LastActiveAt = nullTimePointer(lastSeen)
 		bot.Member.LastActiveAt = bot.LastActiveAt
-		bot.DMVisibility = extractDMVisibility(metadata)
+		bot.DMVisibility = extractDMVisibility(dmVisibility)
 		bot.ConversationCount = convCounts[bot.Member.ID]
 		presence := "offline"
 		if bot.HostDeviceID != "" && s.IsDeviceConnected != nil && s.IsDeviceConnected(bot.HostDeviceID) {
@@ -1144,7 +1152,13 @@ func (s *SQLBackend) ListBots(ctx context.Context, companyID string) ([]Bot, err
 		bot.Member.Presence = presence
 		items = append(items, bot)
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.SortFunc(items, func(a, b Bot) int {
+		return strings.Compare(a.Member.ID, b.Member.ID)
+	})
+	return items, nil
 }
 
 func (s *SQLBackend) SetBotExternalChannels(ctx context.Context, companyID, botID, actorID string, allowed bool) (Bot, error) {

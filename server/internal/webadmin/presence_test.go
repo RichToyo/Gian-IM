@@ -30,8 +30,8 @@ func (c *presenceStubConn) QueryContext(_ context.Context, query string, _ []dri
 		return &presenceStubRows{
 			cols: []string{"id", "handle", "display_name", "avatar_url", "status", "owner_member_id", "host_device_id", "host_label", "last_seen_at", "allowed", "pending", "metadata"},
 			data: [][]driver.Value{
-				{"bot-1", "pa-1", "PA One", nil, "active", "owner-1", "dev-online", "Mac mini", c.lastSeen, false, false, nil},
 				{"bot-2", "pa-2", "PA Two", nil, "active", "owner-1", "dev-offline", "MacBook", nil, true, false, `{"dm_visibility":"public","look":{"kind":"letter"}}`},
+				{"bot-1", "pa-1", "PA One", nil, "active", "owner-1", "dev-online", "Mac mini", c.lastSeen, false, false, nil},
 			},
 		}, nil
 	}
@@ -115,5 +115,32 @@ func TestMemoryBackendListBotsPresence(t *testing.T) {
 	}
 	if bots[1].Presence != "offline" || bots[1].Member.Presence != "offline" {
 		t.Fatalf("bot-2 should be offline: %+v", bots[1])
+	}
+}
+
+func TestExtractDMVisibility(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  sql.NullString
+		want string
+	}{
+		{name: "null", raw: sql.NullString{Valid: false}, want: "private"},
+		{name: "empty", raw: sql.NullString{String: "", Valid: true}, want: "private"},
+		{name: "whitespace", raw: sql.NullString{String: "   ", Valid: true}, want: "private"},
+		{name: "plain_public", raw: sql.NullString{String: "public", Valid: true}, want: "public"},
+		{name: "plain_public_upper", raw: sql.NullString{String: " PUBLIC ", Valid: true}, want: "public"},
+		{name: "plain_private", raw: sql.NullString{String: "private", Valid: true}, want: "private"},
+		{name: "plain_null_literal", raw: sql.NullString{String: "null", Valid: true}, want: "private"},
+		{name: "json_public", raw: sql.NullString{String: `{"dm_visibility":"public","look":{"kind":"letter"}}`, Valid: true}, want: "public"},
+		{name: "json_private", raw: sql.NullString{String: `{"dm_visibility":"private"}`, Valid: true}, want: "private"},
+		{name: "json_missing_key", raw: sql.NullString{String: `{"look":{"kind":"letter"}}`, Valid: true}, want: "private"},
+		{name: "json_malformed", raw: sql.NullString{String: `{invalid`, Valid: true}, want: "private"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractDMVisibility(tc.raw); got != tc.want {
+				t.Fatalf("extractDMVisibility(%+v) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
 	}
 }
