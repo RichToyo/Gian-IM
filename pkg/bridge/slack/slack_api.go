@@ -446,6 +446,28 @@ func (c *SlackClient) RemoveReaction(ctx context.Context, channel, ts, name stri
 	return err
 }
 
+// SetAssistantThreadStatus calls Slack's assistant.threads.setStatus Web API using the bot token.
+// Passing an empty status clears the native AI Assistant status bar.
+func (c *SlackClient) SetAssistantThreadStatus(ctx context.Context, channelID, threadTS, status string, loadingMessages []string) error {
+	if c.botToken == "" {
+		return errors.New("slack bot token is required for assistant.threads.setStatus")
+	}
+	channelID = strings.TrimSpace(channelID)
+	threadTS = strings.TrimSpace(threadTS)
+	if channelID == "" || threadTS == "" {
+		return errors.New("channel_id and thread_ts are required for assistant.threads.setStatus")
+	}
+	payload := map[string]any{
+		"channel_id": channelID,
+		"thread_ts":  threadTS,
+		"status":     status,
+	}
+	if status != "" && len(loadingMessages) > 0 {
+		payload["loading_messages"] = loadingMessages
+	}
+	return c.callJSON(ctx, "assistant.threads.setStatus", c.botToken, payload, nil)
+}
+
 // UploadFile uploads a file to Slack via Slack's v2 external upload flow:
 // files.getUploadURLExternal -> POST upload_url -> files.completeUploadExternal.
 func (c *SlackClient) UploadFile(ctx context.Context, channelID, threadTS, filename string, data []byte) (string, error) {

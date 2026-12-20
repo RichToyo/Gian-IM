@@ -22,20 +22,31 @@ import (
 	"github.com/RichToyo/Gian-IM/pkg/transport/httpapi"
 )
 
-// thinkingMockSlack records reactions.add / reactions.remove / chat.postMessage
-// across primary and per-bot tokens and supports invalid_name injection.
+type recordedAssistantStatus struct {
+	Token              string
+	ChannelID          string
+	ThreadTS           string
+	Status             string
+	LoadingMessages    []string
+	HasLoadingMessages bool
+}
+
+// thinkingMockSlack records assistant.threads.setStatus / reactions.add / reactions.remove /
+// chat.postMessage across primary and per-bot tokens and supports error injection.
 type thinkingMockSlack struct {
 	srv *httptest.Server
 
-	mu                 sync.Mutex
-	tsSeq              int
-	invalidNames       map[string]bool
-	reactions          []recordedReaction
-	posts              []recordedPost
-	primaryBotToken    string
-	primaryBotUserID   string
-	primaryBotID       string
-	botAppsByBotToken  map[string]BotAppConfig
+	mu                   sync.Mutex
+	tsSeq                int
+	invalidNames         map[string]bool
+	assistantStatusError string
+	assistantStatuses    []recordedAssistantStatus
+	reactions            []recordedReaction
+	posts                []recordedPost
+	primaryBotToken      string
+	primaryBotUserID     string
+	primaryBotID         string
+	botAppsByBotToken    map[string]BotAppConfig
 }
 
 func newThinkingMockSlack(t *testing.T, primaryBotTok string, apps []BotAppConfig) *thinkingMockSlack {
@@ -151,6 +162,37 @@ func newThinkingMockSlack(t *testing.T, primaryBotTok string, apps []BotAppConfi
 		m.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
+	mux.HandleFunc("/api/assistant.threads.setStatus", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body struct {
+			ChannelID       string   `json:"channel_id"`
+			ThreadTS        string   `json:"thread_ts"`
+			Status          string   `json:"status"`
+			LoadingMessages []string `json:"loading_messages"`
+		}
+		_ = json.Unmarshal(raw, &body)
+		var rawMap map[string]any
+		_ = json.Unmarshal(raw, &rawMap)
+		_, hasLoadingMessages := rawMap["loading_messages"]
+
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		m.mu.Lock()
+		errCode := m.assistantStatusError
+		m.assistantStatuses = append(m.assistantStatuses, recordedAssistantStatus{
+			Token:              tok,
+			ChannelID:          body.ChannelID,
+			ThreadTS:           body.ThreadTS,
+			Status:             body.Status,
+			LoadingMessages:    body.LoadingMessages,
+			HasLoadingMessages: hasLoadingMessages,
+		})
+		m.mu.Unlock()
+		if errCode != "" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": errCode})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
 
 	m.srv = httptest.NewServer(mux)
 	t.Cleanup(m.srv.Close)
@@ -158,6 +200,20 @@ func newThinkingMockSlack(t *testing.T, primaryBotTok string, apps []BotAppConfi
 }
 
 func (m *thinkingMockSlack) apiURL() string { return m.srv.URL + "/api" }
+
+func (m *thinkingMockSlack) getAssistantStatuses() []recordedAssistantStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]recordedAssistantStatus, len(m.assistantStatuses))
+	copy(out, m.assistantStatuses)
+	return out
+}
+
+func (m *thinkingMockSlack) setAssistantStatusError(code string) {
+	m.mu.Lock()
+	m.assistantStatusError = code
+	m.mu.Unlock()
+}
 
 func (m *thinkingMockSlack) getReactions() []recordedReaction {
 	m.mu.Lock()
@@ -411,7 +467,9 @@ func TestThinkingConfigNormalizationAndEnvLoading(t *testing.T) {
 func TestThinkingImmediateDMBothDirectionsAndThreadRootMatch(t *testing.T) {
 	h := newThinkingHarness(t, "")
 
-	// 1. Slack -> Gian-IM in native DM (Bot Alpha): owner sends root message.
+	// 1. Slack -> Gian-IM in native DM (Bot Alpha): owner sends top-level DM message.
+	// Native per-bot app must use assistant.threads.setStatus (with thread_ts == slackTS)
+	// and must NOT call reactions.add.
 	h.bridge.HandleSlackEvent(h.ctx, SlackEvent{
 		Type:        "message",
 		Channel:     "D_BOT_A",
@@ -421,13 +479,17 @@ func TestThinkingImmediateDMBothDirectionsAndThreadRootMatch(t *testing.T) {
 		Text:        "Hello Bot Alpha!",
 	})
 
-	rx := h.mockSlack.getReactions()
-	if len(rx) != 1 {
-		t.Fatalf("expected 1 thinking reaction add, got %d: %+v", len(rx), rx)
+	if rx := h.mockSlack.getReactions(); len(rx) != 0 {
+		t.Fatalf("expected 0 reactions for native bot app using assistant status, got %d: %+v", len(rx), rx)
 	}
-	if rx[0].Action != "add" || rx[0].Token != "xoxb-bot-a" || rx[0].Channel != "D_BOT_A" ||
-		rx[0].TS != "1700000100.000001" || rx[0].Name != "gian_thinking" {
-		t.Fatalf("unexpected thinking reaction add: %+v", rx[0])
+	st := h.mockSlack.getAssistantStatuses()
+	if len(st) != 1 {
+		t.Fatalf("expected 1 assistant.threads.setStatus call, got %d: %+v", len(st), st)
+	}
+	if st[0].Token != "xoxb-bot-a" || st[0].ChannelID != "D_BOT_A" ||
+		st[0].ThreadTS != "1700000100.000001" || st[0].Status != defaultAssistantStatus ||
+		!st[0].HasLoadingMessages || len(st[0].LoadingMessages) == 0 {
+		t.Fatalf("unexpected assistant.threads.setStatus call: %+v", st[0])
 	}
 
 	// Find the Gian-IM message ID created for that Slack message.
@@ -436,7 +498,7 @@ func TestThinkingImmediateDMBothDirectionsAndThreadRootMatch(t *testing.T) {
 		t.Fatalf("expected message mapping, ok=%v err=%v", ok, err)
 	}
 
-	// Bot Alpha replies in a THREAD (RootID == mapped.GianMsgID) -> must clear reaction on root!
+	// Bot Alpha replies in a THREAD (RootID == mapped.GianMsgID) -> must clear status bar with status=""!
 	botReply, err := h.gian.SendMessage(sdk.WithAsBot(h.ctx, h.botA.ID), c.SendMessageCmd{
 		ClientMsgID:    "bot-a-thread-reply-1",
 		Actor:          h.botA,
@@ -451,16 +513,20 @@ func TestThinkingImmediateDMBothDirectionsAndThreadRootMatch(t *testing.T) {
 		t.Fatalf("HandleGianEvent bot reply: %v", err)
 	}
 
-	rx = h.mockSlack.getReactions()
-	if len(rx) != 2 {
-		t.Fatalf("expected 2 reaction calls (add + remove), got %d: %+v", len(rx), rx)
+	st = h.mockSlack.getAssistantStatuses()
+	if len(st) != 2 {
+		t.Fatalf("expected 2 assistant.threads.setStatus calls (set + clear), got %d: %+v", len(st), st)
 	}
-	if rx[1].Action != "remove" || rx[1].Token != "xoxb-bot-a" || rx[1].Channel != "D_BOT_A" ||
-		rx[1].TS != "1700000100.000001" || rx[1].Name != "gian_thinking" {
-		t.Fatalf("unexpected thinking reaction remove: %+v", rx[1])
+	if st[1].Token != "xoxb-bot-a" || st[1].ChannelID != "D_BOT_A" ||
+		st[1].ThreadTS != "1700000100.000001" || st[1].Status != "" || st[1].HasLoadingMessages {
+		t.Fatalf("unexpected assistant.threads.setStatus clear: %+v", st[1])
+	}
+	if rx := h.mockSlack.getReactions(); len(rx) != 0 {
+		t.Fatalf("expected 0 reactions for native bot app, got %d: %+v", len(rx), rx)
 	}
 
 	// 2. Gian-IM -> Slack in non-native DM (Bot Beta, uses primary client):
+	// Single-app bot continues using reaction emoji.
 	ownerMsg, err := h.gian.SendMessage(h.ctx, c.SendMessageCmd{
 		ClientMsgID:    "owner-gian-dm-b-1",
 		Actor:          h.ownerActor,
@@ -474,14 +540,17 @@ func TestThinkingImmediateDMBothDirectionsAndThreadRootMatch(t *testing.T) {
 		t.Fatalf("HandleGianEvent owner dm B: %v", err)
 	}
 
-	rx = h.mockSlack.getReactions()
-	if len(rx) != 3 {
-		t.Fatalf("expected 3 reaction calls, got %d: %+v", len(rx), rx)
+	rx := h.mockSlack.getReactions()
+	if len(rx) != 1 {
+		t.Fatalf("expected 1 reaction call for non-native Bot Beta, got %d: %+v", len(rx), rx)
 	}
-	ownerSlackTS := rx[2].TS
-	if rx[2].Action != "add" || rx[2].Token != "xoxb-primary" || rx[2].Channel != "C_DM_BOT_B" ||
-		rx[2].Name != "gian_thinking" || ownerSlackTS == "" {
-		t.Fatalf("unexpected thinking reaction add for Bot Beta: %+v", rx[2])
+	ownerSlackTS := rx[0].TS
+	if rx[0].Action != "add" || rx[0].Token != "xoxb-primary" || rx[0].Channel != "C_DM_BOT_B" ||
+		rx[0].Name != "gian_thinking" || ownerSlackTS == "" {
+		t.Fatalf("unexpected thinking reaction add for Bot Beta: %+v", rx[0])
+	}
+	if st2 := h.mockSlack.getAssistantStatuses(); len(st2) != 2 {
+		t.Fatalf("expected no assistant.threads.setStatus for non-native Bot Beta, got %d: %+v", len(st2), st2)
 	}
 
 	// Bot Beta replies on main timeline (RootID == "") -> must clear reaction on root message!
@@ -499,19 +568,116 @@ func TestThinkingImmediateDMBothDirectionsAndThreadRootMatch(t *testing.T) {
 	}
 
 	rx = h.mockSlack.getReactions()
-	if len(rx) != 4 {
-		t.Fatalf("expected 4 reaction calls, got %d: %+v", len(rx), rx)
+	if len(rx) != 2 {
+		t.Fatalf("expected 2 reaction calls (add + remove), got %d: %+v", len(rx), rx)
 	}
-	if rx[3].Action != "remove" || rx[3].Token != "xoxb-primary" || rx[3].Channel != "C_DM_BOT_B" ||
-		rx[3].TS != ownerSlackTS || rx[3].Name != "gian_thinking" {
-		t.Fatalf("unexpected thinking reaction remove for Bot Beta: %+v", rx[3])
+	if rx[1].Action != "remove" || rx[1].Token != "xoxb-primary" || rx[1].Channel != "C_DM_BOT_B" ||
+		rx[1].TS != ownerSlackTS || rx[1].Name != "gian_thinking" {
+		t.Fatalf("unexpected thinking reaction remove for Bot Beta: %+v", rx[1])
+	}
+}
+
+func TestThinkingAssistantThreadReplyUsesSlackThreadTS(t *testing.T) {
+	h := newThinkingHarness(t, "")
+
+	// 1. Slack -> Gian-IM: seed root message, then send a thread reply with ThreadTS != TS.
+	h.bridge.HandleSlackEvent(h.ctx, SlackEvent{
+		Type:        "message",
+		Channel:     "D_BOT_A",
+		ChannelType: "im",
+		User:        "U_OWNER_1",
+		TS:          "1700000150.000001",
+		Text:        "Thread root in DM",
+	})
+	rootMap, ok, err := h.store.GetMessageBySlackTS("D_BOT_A", "1700000150.000001")
+	if err != nil || !ok {
+		t.Fatalf("expected root mapping, ok=%v err=%v", ok, err)
+	}
+	// Bot replies to root to clear initial status.
+	rootReply, err := h.gian.SendMessage(sdk.WithAsBot(h.ctx, h.botA.ID), c.SendMessageCmd{
+		ClientMsgID:    "bot-a-root-reply",
+		Actor:          h.botA,
+		ConversationID: h.dmConvA.ID,
+		RootID:         rootMap.GianMsgID,
+		Body:           "Root reply",
+	})
+	if err != nil {
+		t.Fatalf("bot root reply: %v", err)
+	}
+	if err := h.bridge.HandleGianEvent(h.ctx, makeGianMsgEvent(rootReply)); err != nil {
+		t.Fatalf("HandleGianEvent root reply: %v", err)
+	}
+
+	// Owner sends a follow-up INSIDE the thread (TS != ThreadTS).
+	h.bridge.HandleSlackEvent(h.ctx, SlackEvent{
+		Type:        "message",
+		Channel:     "D_BOT_A",
+		ChannelType: "im",
+		User:        "U_OWNER_1",
+		TS:          "1700000150.000009",
+		ThreadTS:    "1700000150.000001",
+		Text:        "Follow-up in thread",
+	})
+
+	st := h.mockSlack.getAssistantStatuses()
+	if len(st) != 3 {
+		t.Fatalf("expected 3 status calls (root set, root clear, thread set), got %d: %+v", len(st), st)
+	}
+	if st[2].ChannelID != "D_BOT_A" || st[2].ThreadTS != "1700000150.000001" || st[2].Status != defaultAssistantStatus {
+		t.Fatalf("thread reply must target slackThreadTS (1700000150.000001), got %+v", st[2])
+	}
+
+	// Bot replies in that thread -> clears status on slackThreadTS.
+	threadReply, err := h.gian.SendMessage(sdk.WithAsBot(h.ctx, h.botA.ID), c.SendMessageCmd{
+		ClientMsgID:    "bot-a-thread-reply-2",
+		Actor:          h.botA,
+		ConversationID: h.dmConvA.ID,
+		RootID:         rootMap.GianMsgID,
+		Body:           "Thread reply done",
+	})
+	if err != nil {
+		t.Fatalf("bot thread reply: %v", err)
+	}
+	if err := h.bridge.HandleGianEvent(h.ctx, makeGianMsgEvent(threadReply)); err != nil {
+		t.Fatalf("HandleGianEvent thread reply: %v", err)
+	}
+
+	st = h.mockSlack.getAssistantStatuses()
+	if len(st) != 4 {
+		t.Fatalf("expected 4 status calls, got %d: %+v", len(st), st)
+	}
+	if st[3].ThreadTS != "1700000150.000001" || st[3].Status != "" || st[3].HasLoadingMessages {
+		t.Fatalf("expected clear on slackThreadTS 1700000150.000001, got %+v", st[3])
+	}
+
+	// 2. Gian-IM -> Slack outbound mirror of a thread reply must also record slackThreadTS.
+	gianThreadMsg, err := h.gian.SendMessage(h.ctx, c.SendMessageCmd{
+		ClientMsgID:    "owner-gian-thread-followup",
+		Actor:          h.ownerActor,
+		ConversationID: h.dmConvA.ID,
+		RootID:         rootMap.GianMsgID,
+		Body:           "Follow-up from Gian Desktop in same thread",
+	})
+	if err != nil {
+		t.Fatalf("owner gian thread msg: %v", err)
+	}
+	if err := h.bridge.HandleGianEvent(h.ctx, makeGianMsgEvent(gianThreadMsg)); err != nil {
+		t.Fatalf("HandleGianEvent owner gian thread msg: %v", err)
+	}
+
+	st = h.mockSlack.getAssistantStatuses()
+	if len(st) != 5 {
+		t.Fatalf("expected 5 status calls, got %d: %+v", len(st), st)
+	}
+	if st[4].ChannelID != "D_BOT_A" || st[4].ThreadTS != "1700000150.000001" || st[4].Status != defaultAssistantStatus {
+		t.Fatalf("outbound Gian thread reply must target slackThreadTS 1700000150.000001, got %+v", st[4])
 	}
 }
 
 func TestThinkingChannelMentionOnly(t *testing.T) {
 	h := newThinkingHarness(t, "")
 
-	// Unmentioned channel message from Slack -> NO thinking reaction.
+	// Unmentioned channel message from Slack -> NO thinking indicator.
 	h.bridge.HandleSlackEvent(h.ctx, SlackEvent{
 		Type:        "message",
 		Channel:     "C_SHARED_1",
@@ -523,8 +689,11 @@ func TestThinkingChannelMentionOnly(t *testing.T) {
 	if rx := h.mockSlack.getReactions(); len(rx) != 0 {
 		t.Fatalf("expected 0 reactions for unmentioned channel chatter, got %+v", rx)
 	}
+	if st := h.mockSlack.getAssistantStatuses(); len(st) != 0 {
+		t.Fatalf("expected 0 assistant status calls for unmentioned channel chatter, got %+v", st)
+	}
 
-	// Unmentioned channel message from Gian-IM -> NO thinking reaction.
+	// Unmentioned channel message from Gian-IM -> NO thinking indicator.
 	ownerChanMsg, err := h.gian.SendMessage(h.ctx, c.SendMessageCmd{
 		ClientMsgID:    "owner-chan-nomention",
 		Actor:          h.ownerActor,
@@ -540,8 +709,11 @@ func TestThinkingChannelMentionOnly(t *testing.T) {
 	if rx := h.mockSlack.getReactions(); len(rx) != 0 {
 		t.Fatalf("expected 0 reactions for unmentioned Gian channel message, got %+v", rx)
 	}
+	if st := h.mockSlack.getAssistantStatuses(); len(st) != 0 {
+		t.Fatalf("expected 0 assistant status calls for unmentioned Gian channel message, got %+v", st)
+	}
 
-	// Mentioning Bot Alpha (<@U_BOT_A>) in Slack channel -> triggers thinking reaction via Bot Alpha's client!
+	// Mentioning Bot Alpha (<@U_BOT_A>) in Slack channel -> triggers native assistant status via Bot Alpha's client!
 	h.bridge.HandleSlackEvent(h.ctx, SlackEvent{
 		Type:        "message",
 		Channel:     "C_SHARED_1",
@@ -550,18 +722,73 @@ func TestThinkingChannelMentionOnly(t *testing.T) {
 		TS:          "1700000200.000002",
 		Text:        "Hey <@U_BOT_A> please check the build",
 	})
-	rx := h.mockSlack.getReactions()
-	if len(rx) != 1 {
-		t.Fatalf("expected 1 thinking reaction for @Bot Alpha mention, got %d: %+v", len(rx), rx)
+	st := h.mockSlack.getAssistantStatuses()
+	if len(st) != 1 {
+		t.Fatalf("expected 1 assistant.threads.setStatus for @Bot Alpha mention, got %d: %+v", len(st), st)
 	}
-	if rx[0].Action != "add" || rx[0].Token != "xoxb-bot-a" || rx[0].Channel != "C_SHARED_1" ||
-		rx[0].TS != "1700000200.000002" || rx[0].Name != "gian_thinking" {
-		t.Fatalf("unexpected channel mention reaction: %+v", rx[0])
+	if st[0].Token != "xoxb-bot-a" || st[0].ChannelID != "C_SHARED_1" ||
+		st[0].ThreadTS != "1700000200.000002" || st[0].Status != defaultAssistantStatus {
+		t.Fatalf("unexpected channel mention assistant status: %+v", st[0])
+	}
+	if rx := h.mockSlack.getReactions(); len(rx) != 0 {
+		t.Fatalf("expected 0 reactions when assistant.threads.setStatus succeeded, got %+v", rx)
+	}
+}
+
+func TestThinkingAssistantStatusFallbackOnError(t *testing.T) {
+	for _, errCode := range []string{"missing_scope", "invalid_arguments"} {
+		t.Run(errCode, func(t *testing.T) {
+			h := newThinkingHarness(t, ":gian_thinking:")
+			h.mockSlack.setAssistantStatusError(errCode)
+
+			h.bridge.HandleSlackEvent(h.ctx, SlackEvent{
+				Type:        "message",
+				Channel:     "D_BOT_A",
+				ChannelType: "im",
+				User:        "U_OWNER_1",
+				TS:          "1700000250.000001",
+				Text:        "Trigger fallback on " + errCode,
+			})
+
+			st := h.mockSlack.getAssistantStatuses()
+			if len(st) != 1 {
+				t.Fatalf("expected 1 assistant.threads.setStatus attempt, got %d: %+v", len(st), st)
+			}
+			rx := h.mockSlack.getReactions()
+			if len(rx) != 1 || rx[0].Action != "add" || rx[0].Token != "xoxb-bot-a" ||
+				rx[0].Channel != "D_BOT_A" || rx[0].TS != "1700000250.000001" || rx[0].Name != "gian_thinking" {
+				t.Fatalf("expected fallback reaction add, got %+v", rx)
+			}
+
+			// Bot replies -> must remove the fallback reaction (not call setStatus again).
+			botReply, err := h.gian.SendMessage(sdk.WithAsBot(h.ctx, h.botA.ID), c.SendMessageCmd{
+				ClientMsgID:    "bot-a-err-fb-" + errCode,
+				Actor:          h.botA,
+				ConversationID: h.dmConvA.ID,
+				Body:           "Done after fallback!",
+			})
+			if err != nil {
+				t.Fatalf("bot reply: %v", err)
+			}
+			if err := h.bridge.HandleGianEvent(h.ctx, makeGianMsgEvent(botReply)); err != nil {
+				t.Fatalf("HandleGianEvent: %v", err)
+			}
+
+			rx = h.mockSlack.getReactions()
+			if len(rx) != 2 || rx[1].Action != "remove" || rx[1].Token != "xoxb-bot-a" ||
+				rx[1].TS != "1700000250.000001" || rx[1].Name != "gian_thinking" {
+				t.Fatalf("expected fallback reaction remove, got %+v", rx)
+			}
+			if stAfter := h.mockSlack.getAssistantStatuses(); len(stAfter) != 1 {
+				t.Fatalf("expected no extra setStatus calls when clearing reaction mode, got %d", len(stAfter))
+			}
+		})
 	}
 }
 
 func TestThinkingInvalidNameAutomaticFallbackAndExactRemoval(t *testing.T) {
 	h := newThinkingHarness(t, ":gian_thinking:")
+	h.mockSlack.setAssistantStatusError("missing_scope")
 	h.mockSlack.mu.Lock()
 	h.mockSlack.invalidNames["gian_thinking"] = true
 	h.mockSlack.mu.Unlock()
@@ -612,7 +839,7 @@ func TestThinkingInvalidNameAutomaticFallbackAndExactRemoval(t *testing.T) {
 func TestThinkingWorkingUpdatedEventsAndIdempotency(t *testing.T) {
 	h := newThinkingHarness(t, "")
 
-	// Owner sends an unmentioned channel message (records latest owner message, no Trigger A reaction).
+	// Owner sends an unmentioned channel message (records latest owner message, no Trigger A indicator).
 	h.bridge.HandleSlackEvent(h.ctx, SlackEvent{
 		Type:        "message",
 		Channel:     "C_SHARED_1",
@@ -624,15 +851,18 @@ func TestThinkingWorkingUpdatedEventsAndIdempotency(t *testing.T) {
 	if rx := h.mockSlack.getReactions(); len(rx) != 0 {
 		t.Fatalf("expected 0 reactions before working.updated, got %+v", rx)
 	}
+	if st := h.mockSlack.getAssistantStatuses(); len(st) != 0 {
+		t.Fatalf("expected 0 assistant statuses before working.updated, got %+v", st)
+	}
 
-	// working.updated (phase: "thinking") -> adds thinking reaction on latest owner message.
-	sendWorking := func(phase, rootID string) {
+	// working.updated helper with custom label.
+	sendWorking := func(phase, rootID, label string) {
 		payload, _ := json.Marshal(map[string]any{
 			"conversation_id": h.chanConv.ID,
 			"actor_id":        h.botA.ID,
 			"root_id":         rootID,
 			"phase":           phase,
-			"label":           "Analyzing...",
+			"label":           label,
 		})
 		ev := c.Event{
 			ConversationID: h.chanConv.ID,
@@ -645,23 +875,35 @@ func TestThinkingWorkingUpdatedEventsAndIdempotency(t *testing.T) {
 		}
 	}
 
-	sendWorking(c.WorkingPhaseThinking, "")
-	rx := h.mockSlack.getReactions()
-	if len(rx) != 1 || rx[0].Action != "add" || rx[0].TS != "1700000400.000001" || rx[0].Token != "xoxb-bot-a" {
-		t.Fatalf("expected 1 add after thinking event, got %+v", rx)
+	// 1. working.updated (phase: "thinking", label: "Analyzing...") -> sets native assistant status!
+	sendWorking(c.WorkingPhaseThinking, "", "Analyzing...")
+	st := h.mockSlack.getAssistantStatuses()
+	if len(st) != 1 || st[0].Token != "xoxb-bot-a" || st[0].ChannelID != "C_SHARED_1" ||
+		st[0].ThreadTS != "1700000400.000001" || st[0].Status != "Analyzing..." || !st[0].HasLoadingMessages {
+		t.Fatalf("expected 1 assistant status with custom label after thinking event, got %+v", st)
 	}
 
-	// Second working.updated (phase: "working") on same message -> IDEMPOTENT (no extra reactions.add!).
-	sendWorking(c.WorkingPhaseWorking, "")
-	if rx2 := h.mockSlack.getReactions(); len(rx2) != 1 {
-		t.Fatalf("expected idempotent working.updated (still 1 reaction call), got %d: %+v", len(rx2), rx2)
+	// 2. Second working.updated (phase: "working", same label) -> IDEMPOTENT (no extra call!).
+	sendWorking(c.WorkingPhaseWorking, "", "Analyzing...")
+	if st2 := h.mockSlack.getAssistantStatuses(); len(st2) != 1 {
+		t.Fatalf("expected idempotent working.updated (still 1 call), got %d: %+v", len(st2), st2)
 	}
 
-	// working.updated (phase: "idle") -> removes thinking reaction immediately.
-	sendWorking(c.WorkingPhaseIdle, "")
-	rx = h.mockSlack.getReactions()
-	if len(rx) != 2 || rx[1].Action != "remove" || rx[1].TS != "1700000400.000001" || rx[1].Name != "gian_thinking" {
-		t.Fatalf("expected 1 remove after idle event, got %+v", rx)
+	// 3. Third working.updated with UPDATED label -> updates assistant status text cleanly!
+	sendWorking(c.WorkingPhaseWorking, "", "Running tests...")
+	st = h.mockSlack.getAssistantStatuses()
+	if len(st) != 2 || st[1].Status != "Running tests..." || st[1].ThreadTS != "1700000400.000001" {
+		t.Fatalf("expected updated assistant status text 'Running tests...', got %+v", st)
+	}
+
+	// 4. working.updated (phase: "idle") -> clears assistant status immediately with status="".
+	sendWorking(c.WorkingPhaseIdle, "", "")
+	st = h.mockSlack.getAssistantStatuses()
+	if len(st) != 3 || st[2].Status != "" || st[2].HasLoadingMessages || st[2].ThreadTS != "1700000400.000001" {
+		t.Fatalf("expected assistant status clear after idle event, got %+v", st)
+	}
+	if rx := h.mockSlack.getReactions(); len(rx) != 0 {
+		t.Fatalf("expected 0 reactions for native bot app, got %+v", rx)
 	}
 }
 
@@ -669,6 +911,7 @@ func TestThinkingSafetyTTLAutoClear(t *testing.T) {
 	h := newThinkingHarness(t, "")
 	h.bridge.SetThinkingTTL(60 * time.Millisecond)
 
+	// 1. Native bot app: safety TTL clears assistant.threads.setStatus with status="".
 	h.bridge.HandleSlackEvent(h.ctx, SlackEvent{
 		Type:        "message",
 		Channel:     "D_BOT_A",
@@ -678,9 +921,28 @@ func TestThinkingSafetyTTLAutoClear(t *testing.T) {
 		Text:        "Will timeout without reply",
 	})
 
+	waitUntil(t, 2*time.Second, "safety TTL auto-clears assistant thread status", func() bool {
+		st := h.mockSlack.getAssistantStatuses()
+		return len(st) >= 2 && st[1].Status == "" && !st[1].HasLoadingMessages && st[1].ThreadTS == "1700000500.000001"
+	})
+
+	// 2. Non-native bot app: safety TTL clears thinking reaction.
+	ownerMsg, err := h.gian.SendMessage(h.ctx, c.SendMessageCmd{
+		ClientMsgID:    "owner-ttl-dm-b",
+		Actor:          h.ownerActor,
+		ConversationID: h.dmConvB.ID,
+		Body:           "Non-native bot timeout",
+	})
+	if err != nil {
+		t.Fatalf("owner send dm B: %v", err)
+	}
+	if err := h.bridge.HandleGianEvent(h.ctx, makeGianMsgEvent(ownerMsg)); err != nil {
+		t.Fatalf("HandleGianEvent: %v", err)
+	}
+
 	waitUntil(t, 2*time.Second, "safety TTL auto-clears thinking reaction", func() bool {
 		rx := h.mockSlack.getReactions()
-		return len(rx) >= 2 && rx[1].Action == "remove" && rx[1].TS == "1700000500.000001"
+		return len(rx) >= 2 && rx[1].Action == "remove" && rx[1].Channel == "C_DM_BOT_B"
 	})
 }
 
@@ -773,6 +1035,9 @@ func TestThinkingDisabledWithOff(t *testing.T) {
 	if rx := h.mockSlack.getReactions(); len(rx) != 0 {
 		t.Fatalf("expected 0 reactions when SLACK_THINKING_EMOJI=off, got %+v", rx)
 	}
+	if st := h.mockSlack.getAssistantStatuses(); len(st) != 0 {
+		t.Fatalf("expected 0 assistant status calls when SLACK_THINKING_EMOJI=off, got %+v", st)
+	}
 }
 
 func TestThinkingConcurrentLifecycleRace(t *testing.T) {
@@ -786,12 +1051,13 @@ func TestThinkingConcurrentLifecycleRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			ts := fmt.Sprintf("1700000800.%06d", i)
-			h.bridge.recordLatestOwnerMessage(h.dmConvA.ID, fmt.Sprintf("msg-%d", i), "", "D_BOT_A", ts)
-			h.bridge.startThinking(h.ctx, h.dmConvA.ID, fmt.Sprintf("msg-%d", i), h.botA.ID, "D_BOT_A", ts, true)
+			h.bridge.recordLatestOwnerMessage(h.dmConvA.ID, fmt.Sprintf("msg-%d", i), "", "D_BOT_A", ts, "")
+			h.bridge.startThinking(h.ctx, h.dmConvA.ID, fmt.Sprintf("msg-%d", i), h.botA.ID, "D_BOT_A", ts, "", "", true)
 			payload, _ := json.Marshal(map[string]any{
 				"conversation_id": h.dmConvA.ID,
 				"actor_id":        h.botA.ID,
 				"phase":           c.WorkingPhaseWorking,
+				"label":           fmt.Sprintf("Step %d", i),
 			})
 			_ = h.bridge.HandleGianEvent(h.ctx, c.Event{
 				ConversationID: h.dmConvA.ID,

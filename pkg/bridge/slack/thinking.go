@@ -10,9 +10,22 @@ import (
 	c "github.com/RichToyo/Gian-IM/pkg/contract"
 )
 
-// DefaultThinkingTTL is the safety auto-clear timeout so a thinking reaction
+// DefaultThinkingTTL is the safety auto-clear timeout so a thinking indicator
 // can never remain stuck indefinitely if a bot fails to reply or send idle.
 const DefaultThinkingTTL = 5 * time.Minute
+
+const (
+	thinkingModeAssistantStatus = "assistant_status"
+	thinkingModeReaction        = "reaction"
+
+	defaultAssistantStatus = "is thinking..."
+)
+
+var defaultAssistantLoadingMessages = []string{
+	"Thinking...",
+	"Working on it...",
+	"Putting the reply together...",
+}
 
 type thinkingKey struct {
 	GianConvID  string
@@ -21,9 +34,12 @@ type thinkingKey struct {
 }
 
 type thinkingEntry struct {
+	Mode           string // "assistant_status" or "reaction"
 	SlackChannelID string
 	SlackTS        string
+	SlackThreadTS  string
 	EmojiName      string
+	StatusText     string
 	BotMemberID    string
 	StartedAt      time.Time
 	cancelTimer    *time.Timer
@@ -39,6 +55,7 @@ type ownerMsgScopeKey struct {
 type ownerSlackMsg struct {
 	SlackChannelID string
 	SlackTS        string
+	SlackThreadTS  string
 	GianMsgID      string
 	UpdatedAt      time.Time
 }
@@ -100,13 +117,14 @@ func (b *Bridge) stopAllThinkingTimers() {
 	}
 }
 
-func (b *Bridge) recordLatestOwnerMessage(convID, msgID, rootID, slackChannelID, slackTS string) {
+func (b *Bridge) recordLatestOwnerMessage(convID, msgID, rootID, slackChannelID, slackTS, slackThreadTS string) {
 	if convID == "" || slackChannelID == "" || slackTS == "" {
 		return
 	}
 	rec := ownerSlackMsg{
 		SlackChannelID: slackChannelID,
 		SlackTS:        slackTS,
+		SlackThreadTS:  slackThreadTS,
 		GianMsgID:      msgID,
 		UpdatedAt:      time.Now(),
 	}
@@ -231,9 +249,9 @@ func (b *Bridge) resolveTargetBotsForOwnerMessage(ctx context.Context, convID, s
 }
 
 // onOwnerMessageMirrored records the owner message as the latest owner message for its scope
-// and immediately triggers thinking reactions for target bots (Trigger A).
-func (b *Bridge) onOwnerMessageMirrored(ctx context.Context, convID, msgID, rootID, slackChannelID, slackTS string, mentions []c.Actor) {
-	b.recordLatestOwnerMessage(convID, msgID, rootID, slackChannelID, slackTS)
+// and immediately triggers thinking indicators for target bots (Trigger A).
+func (b *Bridge) onOwnerMessageMirrored(ctx context.Context, convID, msgID, rootID, slackChannelID, slackTS, slackThreadTS string, mentions []c.Actor) {
+	b.recordLatestOwnerMessage(convID, msgID, rootID, slackChannelID, slackTS, slackThreadTS)
 	if b.thinkingEmoji() == "" {
 		return
 	}
@@ -248,14 +266,27 @@ func (b *Bridge) onOwnerMessageMirrored(ctx context.Context, convID, msgID, root
 		isRoot = true
 	}
 	for _, botID := range targets {
-		b.startThinking(ctx, convID, threadScope, botID, slackChannelID, slackTS, isRoot)
+		b.startThinking(ctx, convID, threadScope, botID, slackChannelID, slackTS, slackThreadTS, "", isRoot)
 	}
 }
 
-func (b *Bridge) startThinking(ctx context.Context, convID, threadScope, botMemberID, slackChannelID, slackTS string, isRootMsg bool) {
+func (b *Bridge) startThinking(ctx context.Context, convID, threadScope, botMemberID, slackChannelID, slackTS, slackThreadTS, statusLabel string, isRootMsg bool) {
 	if b.thinkingEmoji() == "" || convID == "" || botMemberID == "" || slackChannelID == "" || slackTS == "" {
 		return
 	}
+	effectiveThreadTS := strings.TrimSpace(slackThreadTS)
+	if effectiveThreadTS == "" {
+		effectiveThreadTS = strings.TrimSpace(slackTS)
+	}
+	trimmedLabel := strings.TrimSpace(statusLabel)
+	statusText := trimmedLabel
+	if statusText == "" {
+		statusText = defaultAssistantStatus
+	}
+
+	ba := b.botAppByGianID(botMemberID)
+	hasNativeBotApp := ba != nil && ba.client != nil
+
 	key := thinkingKey{
 		GianConvID:  convID,
 		ThreadScope: threadScope,
@@ -267,7 +298,7 @@ func (b *Bridge) startThinking(ctx context.Context, convID, threadScope, botMemb
 	b.thinkingMu.Lock()
 	// Idempotency: if this bot already has an active thinking indicator on the exact same
 	// Slack message in this conversation (regardless of whether threadScope was msgID or ""),
-	// refresh its safety timer without making a duplicate reactions.add call.
+	// refresh its safety timer (and update assistant status text if a new custom label arrived).
 	for k, existing := range b.thinkingActive {
 		if k.GianConvID == convID && k.BotMemberID == botMemberID &&
 			existing.SlackChannelID == slackChannelID && existing.SlackTS == slackTS {
@@ -282,13 +313,28 @@ func (b *Bridge) startThinking(ctx context.Context, convID, threadScope, botMemb
 			existing.cancelTimer = time.AfterFunc(ttl, func() {
 				b.expireThinking(keyCopy, gen)
 			})
+			updateStatus := false
+			targetThreadTS := existing.SlackThreadTS
+			if targetThreadTS == "" {
+				targetThreadTS = effectiveThreadTS
+			}
+			if existing.Mode == thinkingModeAssistantStatus && trimmedLabel != "" && trimmedLabel != existing.StatusText {
+				existing.StatusText = trimmedLabel
+				updateStatus = true
+			}
 			b.thinkingMu.Unlock()
+			if updateStatus && hasNativeBotApp && targetThreadTS != "" {
+				if err := ba.client.SetAssistantThreadStatus(ctx, existing.SlackChannelID, targetThreadTS, trimmedLabel, defaultAssistantLoadingMessages); err != nil {
+					b.logger.Printf("[bridge] warning: update assistant thread status for bot=%s on %s/%s failed: %v",
+						botMemberID, existing.SlackChannelID, targetThreadTS, err)
+				}
+			}
 			return
 		}
 	}
 
 	// If an older entry exists for the same (conv, threadScope, bot) on a different message,
-	// cancel its timer and remove the old reaction before placing the new one.
+	// cancel its timer and clear the old indicator before placing the new one.
 	if existing, ok := b.thinkingActive[key]; ok {
 		if existing.cancelTimer != nil {
 			existing.cancelTimer.Stop()
@@ -300,17 +346,34 @@ func (b *Bridge) startThinking(ctx context.Context, convID, threadScope, botMemb
 	b.thinkingMu.Unlock()
 
 	if staleEntry != nil {
-		b.removeThinkingReaction(ctx, staleEntry)
+		b.clearThinkingIndicator(ctx, staleEntry)
 	}
 
-	actualEmoji, err := b.addThinkingReaction(ctx, botMemberID, slackChannelID, slackTS)
-	if err != nil {
-		b.logger.Printf("[bridge] warning: add thinking reaction for bot=%s on %s/%s failed: %v",
-			botMemberID, slackChannelID, slackTS, err)
-		return
+	mode := thinkingModeReaction
+	actualEmoji := ""
+	activeStatus := ""
+
+	if hasNativeBotApp && effectiveThreadTS != "" {
+		if err := ba.client.SetAssistantThreadStatus(ctx, slackChannelID, effectiveThreadTS, statusText, defaultAssistantLoadingMessages); err == nil {
+			mode = thinkingModeAssistantStatus
+			activeStatus = statusText
+		} else {
+			b.logger.Printf("[bridge] warning: assistant.threads.setStatus for bot=%s on %s/%s failed (%v); falling back to reaction emoji",
+				botMemberID, slackChannelID, effectiveThreadTS, err)
+		}
 	}
-	if actualEmoji == "" {
-		return
+
+	if mode == thinkingModeReaction {
+		var err error
+		actualEmoji, err = b.addThinkingReaction(ctx, botMemberID, slackChannelID, slackTS)
+		if err != nil {
+			b.logger.Printf("[bridge] warning: add thinking reaction for bot=%s on %s/%s failed: %v",
+				botMemberID, slackChannelID, slackTS, err)
+			return
+		}
+		if actualEmoji == "" {
+			return
+		}
 	}
 
 	b.thinkingMu.Lock()
@@ -320,9 +383,12 @@ func (b *Bridge) startThinking(ctx context.Context, convID, threadScope, botMemb
 	b.thinkingGen++
 	gen := b.thinkingGen
 	entry := &thinkingEntry{
+		Mode:           mode,
 		SlackChannelID: slackChannelID,
 		SlackTS:        slackTS,
+		SlackThreadTS:  effectiveThreadTS,
 		EmojiName:      actualEmoji,
+		StatusText:     activeStatus,
 		BotMemberID:    botMemberID,
 		StartedAt:      time.Now(),
 		gen:            gen,
@@ -365,6 +431,28 @@ func (b *Bridge) addThinkingReaction(ctx context.Context, botMemberID, slackChan
 		return "", err
 	}
 	return emoji, nil
+}
+
+func (b *Bridge) clearThinkingIndicator(ctx context.Context, entry *thinkingEntry) {
+	if entry == nil || entry.SlackChannelID == "" {
+		return
+	}
+	if entry.Mode == thinkingModeAssistantStatus {
+		threadTS := entry.SlackThreadTS
+		if threadTS == "" {
+			threadTS = entry.SlackTS
+		}
+		if threadTS == "" {
+			return
+		}
+		client := b.slackClientForBot(entry.BotMemberID)
+		if err := client.SetAssistantThreadStatus(ctx, entry.SlackChannelID, threadTS, "", nil); err != nil {
+			b.logger.Printf("[bridge] warning: clear assistant thread status for bot=%s on %s/%s failed: %v",
+				entry.BotMemberID, entry.SlackChannelID, threadTS, err)
+		}
+		return
+	}
+	b.removeThinkingReaction(ctx, entry)
 }
 
 func (b *Bridge) removeThinkingReaction(ctx context.Context, entry *thinkingEntry) {
@@ -417,7 +505,7 @@ func (b *Bridge) stopThinking(ctx context.Context, convID, rootID, botMemberID s
 	b.thinkingMu.Unlock()
 
 	for _, entry := range toRemove {
-		b.removeThinkingReaction(ctx, entry)
+		b.clearThinkingIndicator(ctx, entry)
 	}
 }
 
@@ -433,7 +521,7 @@ func (b *Bridge) expireThinking(k thinkingKey, gen uint64) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	b.removeThinkingReaction(ctx, entry)
+	b.clearThinkingIndicator(ctx, entry)
 }
 
 func (b *Bridge) handleGianWorkingUpdated(ctx context.Context, ev c.Event) error {
@@ -465,7 +553,7 @@ func (b *Bridge) handleGianWorkingUpdated(ctx context.Context, ev c.Event) error
 		if !ok {
 			return nil
 		}
-		b.startThinking(ctx, convID, rootID, actorID, target.SlackChannelID, target.SlackTS, rootID == "")
+		b.startThinking(ctx, convID, rootID, actorID, target.SlackChannelID, target.SlackTS, target.SlackThreadTS, strings.TrimSpace(p.Label), rootID == "")
 	case c.WorkingPhaseIdle:
 		b.stopThinking(ctx, convID, rootID, actorID)
 	}
@@ -485,7 +573,7 @@ func (b *Bridge) isManagedThinkingReaction(slackChannelID, slackTS, reactionName
 	b.thinkingMu.Lock()
 	defer b.thinkingMu.Unlock()
 	for _, entry := range b.thinkingActive {
-		if entry.SlackChannelID == slackChannelID && entry.SlackTS == slackTS && strings.EqualFold(entry.EmojiName, rx) {
+		if entry.Mode == thinkingModeReaction && entry.SlackChannelID == slackChannelID && entry.SlackTS == slackTS && strings.EqualFold(entry.EmojiName, rx) {
 			return true
 		}
 	}

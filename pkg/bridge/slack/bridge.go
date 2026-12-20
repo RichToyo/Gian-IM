@@ -1122,7 +1122,7 @@ func (b *Bridge) mirrorGianMessage(ctx context.Context, msg c.Message, live bool
 	if live {
 		isOwner := msg.Sender.Kind == c.Human && b.owner.ID != "" && msg.Sender.ID == b.owner.ID
 		if isOwner {
-			b.onOwnerMessageMirrored(ctx, msg.ConversationID, msg.ID, msg.RootID, slackChannelID, slackTS, msg.Mentions)
+			b.onOwnerMessageMirrored(ctx, msg.ConversationID, msg.ID, msg.RootID, slackChannelID, slackTS, threadTS, msg.Mentions)
 		} else if msg.Sender.Kind == c.Bot || (msg.Sender.ID != "" && msg.Sender.ID != b.owner.ID) {
 			b.stopThinking(ctx, msg.ConversationID, msg.RootID, msg.Sender.ID)
 		}
@@ -1596,7 +1596,7 @@ func (b *Bridge) handleSlackMessageCreated(ctx context.Context, ev SlackEvent) e
 	}); err != nil {
 		return err
 	}
-	b.onOwnerMessageMirrored(ctx, gianConvID, sent.ID, gianRootID, ev.Channel, ev.TS, mentions)
+	b.onOwnerMessageMirrored(ctx, gianConvID, sent.ID, gianRootID, ev.Channel, ev.TS, ev.ThreadTS, mentions)
 	succeeded = true
 	return nil
 }
