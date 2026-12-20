@@ -372,15 +372,19 @@ func (b *Bridge) startThinking(ctx context.Context, convID, threadScope, botMemb
 		}
 	}
 
-	if mode == thinkingModeReaction {
+	// Always attach the seen/thinking reaction (e.g. :eyes:) on the owner's message,
+	// even when native assistant.threads.setStatus is active, so the owner gets an
+	// immediate visual receipt (:eyes:) that cleanly transitions to :white_check_mark: on reply.
+	if b.thinkingEmoji() != "" {
 		var err error
 		actualEmoji, err = b.addThinkingReaction(ctx, botMemberID, slackChannelID, slackTS)
 		if err != nil {
 			b.logger.Printf("[bridge] warning: add thinking reaction for bot=%s on %s/%s failed: %v",
 				botMemberID, slackChannelID, slackTS, err)
-			return
-		}
-		if actualEmoji == "" {
+			if mode == thinkingModeReaction {
+				return
+			}
+		} else if actualEmoji == "" && mode == thinkingModeReaction {
 			return
 		}
 	}
@@ -451,13 +455,15 @@ func (b *Bridge) clearThinkingIndicator(ctx context.Context, entry *thinkingEntr
 		if threadTS == "" {
 			threadTS = entry.SlackTS
 		}
-		if threadTS == "" {
-			return
+		if threadTS != "" {
+			client := b.slackClientForBot(entry.BotMemberID)
+			if err := client.SetAssistantThreadStatus(ctx, entry.SlackChannelID, threadTS, "", nil); err != nil {
+				b.logger.Printf("[bridge] warning: clear assistant thread status for bot=%s on %s/%s failed: %v",
+					entry.BotMemberID, entry.SlackChannelID, threadTS, err)
+			}
 		}
-		client := b.slackClientForBot(entry.BotMemberID)
-		if err := client.SetAssistantThreadStatus(ctx, entry.SlackChannelID, threadTS, "", nil); err != nil {
-			b.logger.Printf("[bridge] warning: clear assistant thread status for bot=%s on %s/%s failed: %v",
-				entry.BotMemberID, entry.SlackChannelID, threadTS, err)
+		if entry.EmojiName != "" {
+			b.removeThinkingReaction(ctx, entry)
 		}
 		return
 	}
@@ -605,7 +611,7 @@ func (b *Bridge) isManagedThinkingReaction(slackChannelID, slackTS, reactionName
 	b.thinkingMu.Lock()
 	defer b.thinkingMu.Unlock()
 	for _, entry := range b.thinkingActive {
-		if entry.Mode == thinkingModeReaction && entry.SlackChannelID == slackChannelID && entry.SlackTS == slackTS && strings.EqualFold(entry.EmojiName, rx) {
+		if entry.SlackChannelID == slackChannelID && entry.SlackTS == slackTS && strings.EqualFold(entry.EmojiName, rx) {
 			return true
 		}
 	}

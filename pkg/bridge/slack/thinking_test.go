@@ -468,8 +468,8 @@ func TestThinkingImmediateDMBothDirectionsAndThreadRootMatch(t *testing.T) {
 	h := newThinkingHarness(t, "")
 
 	// 1. Slack -> Gian-IM in native DM (Bot Alpha): owner sends top-level DM message.
-	// Native per-bot app must use assistant.threads.setStatus (with thread_ts == slackTS)
-	// and must NOT call reactions.add.
+	// Native per-bot app uses assistant.threads.setStatus (with thread_ts == slackTS)
+	// AND immediately adds the seen reaction (:eyes:) on the owner's message.
 	h.bridge.HandleSlackEvent(h.ctx, SlackEvent{
 		Type:        "message",
 		Channel:     "D_BOT_A",
@@ -479,8 +479,11 @@ func TestThinkingImmediateDMBothDirectionsAndThreadRootMatch(t *testing.T) {
 		Text:        "Hello Bot Alpha!",
 	})
 
-	if rx := h.mockSlack.getReactions(); len(rx) != 0 {
-		t.Fatalf("expected 0 reactions for native bot app using assistant status, got %d: %+v", len(rx), rx)
+	if rx := h.mockSlack.getReactions(); len(rx) != 1 ||
+		rx[0].Action != "add" || rx[0].Token != "xoxb-bot-a" ||
+		rx[0].Channel != "D_BOT_A" || rx[0].TS != "1700000100.000001" ||
+		rx[0].Name != DefaultThinkingEmoji {
+		t.Fatalf("expected 1 seen reaction (%s) for native bot app, got %d: %+v", DefaultThinkingEmoji, len(rx), rx)
 	}
 	st := h.mockSlack.getAssistantStatuses()
 	if len(st) != 1 {
@@ -521,11 +524,14 @@ func TestThinkingImmediateDMBothDirectionsAndThreadRootMatch(t *testing.T) {
 		st[1].ThreadTS != "1700000100.000001" || st[1].Status != "" || st[1].HasLoadingMessages {
 		t.Fatalf("unexpected assistant.threads.setStatus clear: %+v", st[1])
 	}
-	if rx := h.mockSlack.getReactions(); len(rx) != 1 ||
-		rx[0].Action != "add" || rx[0].Token != "xoxb-bot-a" ||
-		rx[0].Channel != "D_BOT_A" || rx[0].TS != "1700000100.000001" ||
-		rx[0].Name != DefaultDoneEmoji {
-		t.Fatalf("expected 1 done reaction (%s) for native bot app, got %d: %+v", DefaultDoneEmoji, len(rx), rx)
+	if rx := h.mockSlack.getReactions(); len(rx) != 3 ||
+		rx[1].Action != "remove" || rx[1].Token != "xoxb-bot-a" ||
+		rx[1].Channel != "D_BOT_A" || rx[1].TS != "1700000100.000001" ||
+		rx[1].Name != DefaultThinkingEmoji ||
+		rx[2].Action != "add" || rx[2].Token != "xoxb-bot-a" ||
+		rx[2].Channel != "D_BOT_A" || rx[2].TS != "1700000100.000001" ||
+		rx[2].Name != DefaultDoneEmoji {
+		t.Fatalf("expected seen add + remove (%s) + done add (%s) for native bot app, got %d: %+v", DefaultThinkingEmoji, DefaultDoneEmoji, len(rx), rx)
 	}
 
 	// 2. Gian-IM -> Slack in non-native DM (Bot Beta, uses primary client):
@@ -544,13 +550,13 @@ func TestThinkingImmediateDMBothDirectionsAndThreadRootMatch(t *testing.T) {
 	}
 
 	rx := h.mockSlack.getReactions()
-	if len(rx) != 2 {
-		t.Fatalf("expected 2 reaction calls (Bot A done + Bot Beta thinking add), got %d: %+v", len(rx), rx)
+	if len(rx) != 4 {
+		t.Fatalf("expected 4 reaction calls (Bot A add/remove/done + Bot Beta thinking add), got %d: %+v", len(rx), rx)
 	}
-	ownerSlackTS := rx[1].TS
-	if rx[1].Action != "add" || rx[1].Token != "xoxb-primary" || rx[1].Channel != "C_DM_BOT_B" ||
-		rx[1].Name != "gian_thinking" || ownerSlackTS == "" {
-		t.Fatalf("unexpected thinking reaction add for Bot Beta: %+v", rx[1])
+	ownerSlackTS := rx[3].TS
+	if rx[3].Action != "add" || rx[3].Token != "xoxb-primary" || rx[3].Channel != "C_DM_BOT_B" ||
+		rx[3].Name != DefaultThinkingEmoji || ownerSlackTS == "" {
+		t.Fatalf("unexpected thinking reaction add for Bot Beta: %+v", rx[3])
 	}
 	if st2 := h.mockSlack.getAssistantStatuses(); len(st2) != 2 {
 		t.Fatalf("expected no assistant.threads.setStatus for non-native Bot Beta, got %d: %+v", len(st2), st2)
@@ -571,16 +577,16 @@ func TestThinkingImmediateDMBothDirectionsAndThreadRootMatch(t *testing.T) {
 	}
 
 	rx = h.mockSlack.getReactions()
-	if len(rx) != 4 {
-		t.Fatalf("expected 4 reaction calls (Bot A done + Bot Beta add/remove/done), got %d: %+v", len(rx), rx)
+	if len(rx) != 6 {
+		t.Fatalf("expected 6 reaction calls (Bot A add/remove/done + Bot Beta add/remove/done), got %d: %+v", len(rx), rx)
 	}
-	if rx[2].Action != "remove" || rx[2].Token != "xoxb-primary" || rx[2].Channel != "C_DM_BOT_B" ||
-		rx[2].TS != ownerSlackTS || rx[2].Name != "gian_thinking" {
-		t.Fatalf("unexpected thinking reaction remove for Bot Beta: %+v", rx[2])
+	if rx[4].Action != "remove" || rx[4].Token != "xoxb-primary" || rx[4].Channel != "C_DM_BOT_B" ||
+		rx[4].TS != ownerSlackTS || rx[4].Name != DefaultThinkingEmoji {
+		t.Fatalf("unexpected thinking reaction remove for Bot Beta: %+v", rx[4])
 	}
-	if rx[3].Action != "add" || rx[3].Token != "xoxb-primary" || rx[3].Channel != "C_DM_BOT_B" ||
-		rx[3].TS != ownerSlackTS || rx[3].Name != DefaultDoneEmoji {
-		t.Fatalf("unexpected done reaction add for Bot Beta: %+v", rx[3])
+	if rx[5].Action != "add" || rx[5].Token != "xoxb-primary" || rx[5].Channel != "C_DM_BOT_B" ||
+		rx[5].TS != ownerSlackTS || rx[5].Name != DefaultDoneEmoji {
+		t.Fatalf("unexpected done reaction add for Bot Beta: %+v", rx[5])
 	}
 }
 
@@ -737,8 +743,11 @@ func TestThinkingChannelMentionOnly(t *testing.T) {
 		st[0].ThreadTS != "1700000200.000002" || st[0].Status != defaultAssistantStatus {
 		t.Fatalf("unexpected channel mention assistant status: %+v", st[0])
 	}
-	if rx := h.mockSlack.getReactions(); len(rx) != 0 {
-		t.Fatalf("expected 0 reactions when assistant.threads.setStatus succeeded, got %+v", rx)
+	if rx := h.mockSlack.getReactions(); len(rx) != 1 ||
+		rx[0].Action != "add" || rx[0].Token != "xoxb-bot-a" ||
+		rx[0].Channel != "C_SHARED_1" || rx[0].TS != "1700000200.000002" ||
+		rx[0].Name != DefaultThinkingEmoji {
+		t.Fatalf("expected 1 seen reaction (%s) alongside assistant status, got %+v", DefaultThinkingEmoji, rx)
 	}
 }
 
@@ -914,11 +923,13 @@ func TestThinkingWorkingUpdatedEventsAndIdempotency(t *testing.T) {
 	if len(st) != 3 || st[2].Status != "" || st[2].HasLoadingMessages || st[2].ThreadTS != "1700000400.000001" {
 		t.Fatalf("expected assistant status clear after idle event, got %+v", st)
 	}
-	if rx := h.mockSlack.getReactions(); len(rx) != 1 ||
-		rx[0].Action != "add" || rx[0].Token != "xoxb-bot-a" ||
-		rx[0].Channel != "C_SHARED_1" || rx[0].TS != "1700000400.000001" ||
-		rx[0].Name != DefaultDoneEmoji {
-		t.Fatalf("expected 1 done reaction (%s) after idle event, got %+v", DefaultDoneEmoji, rx)
+	if rx := h.mockSlack.getReactions(); len(rx) != 3 ||
+		rx[0].Action != "add" || rx[0].Name != DefaultThinkingEmoji ||
+		rx[1].Action != "remove" || rx[1].Name != DefaultThinkingEmoji ||
+		rx[2].Action != "add" || rx[2].Token != "xoxb-bot-a" ||
+		rx[2].Channel != "C_SHARED_1" || rx[2].TS != "1700000400.000001" ||
+		rx[2].Name != DefaultDoneEmoji {
+		t.Fatalf("expected seen add/remove (%s) + done reaction (%s) after idle event, got %+v", DefaultThinkingEmoji, DefaultDoneEmoji, rx)
 	}
 }
 
@@ -940,8 +951,15 @@ func TestThinkingSafetyTTLAutoClear(t *testing.T) {
 		st := h.mockSlack.getAssistantStatuses()
 		return len(st) >= 2 && st[1].Status == "" && !st[1].HasLoadingMessages && st[1].ThreadTS == "1700000500.000001"
 	})
-	if rx := h.mockSlack.getReactions(); len(rx) != 0 {
-		t.Fatalf("expected 0 reactions (no done checkmark) on safety TTL timeout, got %+v", rx)
+	waitUntil(t, 2*time.Second, "safety TTL auto-clears seen reaction for native bot app", func() bool {
+		rx := h.mockSlack.getReactions()
+		return len(rx) >= 2 && rx[0].Action == "add" && rx[0].Name == DefaultThinkingEmoji &&
+			rx[1].Action == "remove" && rx[1].Name == DefaultThinkingEmoji
+	})
+	for _, r := range h.mockSlack.getReactions() {
+		if r.Name == DefaultDoneEmoji {
+			t.Fatalf("unexpected done reaction %s on safety TTL timeout: %+v", DefaultDoneEmoji, r)
+		}
 	}
 
 	// 2. Non-native bot app: safety TTL clears thinking reaction without adding done reaction.
@@ -959,8 +977,12 @@ func TestThinkingSafetyTTLAutoClear(t *testing.T) {
 	}
 
 	waitUntil(t, 2*time.Second, "safety TTL auto-clears thinking reaction", func() bool {
-		rx := h.mockSlack.getReactions()
-		return len(rx) >= 2 && rx[1].Action == "remove" && rx[1].Channel == "C_DM_BOT_B"
+		for _, r := range h.mockSlack.getReactions() {
+			if r.Action == "remove" && r.Channel == "C_DM_BOT_B" && r.Name == DefaultThinkingEmoji {
+				return true
+			}
+		}
+		return false
 	})
 	for _, r := range h.mockSlack.getReactions() {
 		if r.Name == DefaultDoneEmoji {
@@ -1012,7 +1034,7 @@ func TestThinkingZeroReactionMirrorPollution(t *testing.T) {
 		{
 			Type:     "reaction_added",
 			User:     "U_OWNER_1",
-			Reaction: "gian_thinking",
+			Reaction: DefaultThinkingEmoji,
 			Item:     &SlackReactionItem{Type: "message", Channel: "D_BOT_A", TS: "1700000600.000001"},
 		},
 		{
@@ -1129,8 +1151,10 @@ func TestDoneEmojiDisabledWithOffAndConfigNormalization(t *testing.T) {
 	if len(st) != 2 || st[1].Status != "" {
 		t.Fatalf("expected assistant status set + clear, got %+v", st)
 	}
-	if rx := h.mockSlack.getReactions(); len(rx) != 0 {
-		t.Fatalf("expected 0 reactions when SLACK_DONE_EMOJI=off, got %+v", rx)
+	if rx := h.mockSlack.getReactions(); len(rx) != 2 ||
+		rx[0].Action != "add" || rx[0].Name != DefaultThinkingEmoji ||
+		rx[1].Action != "remove" || rx[1].Name != DefaultThinkingEmoji {
+		t.Fatalf("expected seen add/remove only (no done reaction) when SLACK_DONE_EMOJI=off, got %+v", rx)
 	}
 }
 

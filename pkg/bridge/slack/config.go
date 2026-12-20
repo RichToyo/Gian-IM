@@ -18,7 +18,7 @@ const (
 	DefaultStateDirName          = ".gian-slack-bridge"
 	DefaultBotAppsFileName       = ".gian-slack-bridge-bots.json"
 	DefaultDeviceLabel           = "gian-slack-bridge"
-	DefaultThinkingEmoji         = "gian_thinking"
+	DefaultThinkingEmoji         = "eyes"
 	DefaultFallbackThinkingEmoji = "hourglass_flowing_sand"
 	DefaultDoneEmoji             = "white_check_mark"
 )
