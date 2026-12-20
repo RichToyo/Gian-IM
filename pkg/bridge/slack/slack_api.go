@@ -176,6 +176,54 @@ func (c *SlackClient) doSlackAPI(req *http.Request, method string, respOut any) 
 	return nil
 }
 
+// SlackAuthTest describes the response from Slack's auth.test Web API.
+type SlackAuthTest struct {
+	URL    string `json:"url"`
+	Team   string `json:"team"`
+	User   string `json:"user"`
+	TeamID string `json:"team_id"`
+	UserID string `json:"user_id"`
+	BotID  string `json:"bot_id"`
+}
+
+// AuthTest calls auth.test using the bot token to resolve the bot's user_id and bot_id.
+func (c *SlackClient) AuthTest(ctx context.Context) (SlackAuthTest, error) {
+	if c.botToken == "" {
+		return SlackAuthTest{}, errors.New("slack bot token is required for auth.test")
+	}
+	var out SlackAuthTest
+	if err := c.callJSON(ctx, "auth.test", c.botToken, nil, &out); err != nil {
+		return SlackAuthTest{}, err
+	}
+	return out, nil
+}
+
+// OpenDMConversation opens or retrieves the native 1:1 DM channel (D...) between this bot and userID.
+func (c *SlackClient) OpenDMConversation(ctx context.Context, userID string) (string, error) {
+	if c.botToken == "" {
+		return "", errors.New("slack bot token is required for conversations.open")
+	}
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return "", errors.New("userID is required for conversations.open")
+	}
+	var out struct {
+		Channel struct {
+			ID string `json:"id"`
+		} `json:"channel"`
+	}
+	if err := c.callJSON(ctx, "conversations.open", c.botToken, map[string]any{
+		"users": userID,
+	}, &out); err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(out.Channel.ID)
+	if id == "" {
+		return "", errors.New("slack conversations.open returned empty channel id")
+	}
+	return id, nil
+}
+
 // OpenSocketModeConnection calls apps.connections.open with SLACK_APP_TOKEN and returns the WSS URL.
 func (c *SlackClient) OpenSocketModeConnection(ctx context.Context) (string, error) {
 	if c.appToken == "" {

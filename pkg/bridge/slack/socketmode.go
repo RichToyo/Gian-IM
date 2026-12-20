@@ -66,6 +66,7 @@ type SlackEvent struct {
 	BotID           string               `json:"bot_id"`
 	Text            string               `json:"text"`
 	TS              string               `json:"ts"`
+	EventTS         string               `json:"event_ts"`
 	ThreadTS        string               `json:"thread_ts"`
 	DeletedTS       string               `json:"deleted_ts"`
 	Files           []SlackFile          `json:"files"`
@@ -78,6 +79,7 @@ type SlackEvent struct {
 // SocketModeRunner connects to Slack Socket Mode, ACKs every envelope immediately,
 // dispatches events_api frames, and reconnects automatically on disconnect or refresh.
 type SocketModeRunner struct {
+	label     string
 	slack     *SlackClient
 	dialer    *websocket.Dialer
 	logger    *log.Logger
@@ -87,10 +89,19 @@ type SocketModeRunner struct {
 
 // NewSocketModeRunner creates a SocketModeRunner.
 func NewSocketModeRunner(slackClient *SlackClient, logger *log.Logger, onEvent func(context.Context, SlackEvent)) *SocketModeRunner {
+	return NewNamedSocketModeRunner("slack-ws", slackClient, logger, onEvent)
+}
+
+// NewNamedSocketModeRunner creates a SocketModeRunner with a custom log tag (never containing secrets).
+func NewNamedSocketModeRunner(label string, slackClient *SlackClient, logger *log.Logger, onEvent func(context.Context, SlackEvent)) *SocketModeRunner {
 	if logger == nil {
 		logger = log.Default()
 	}
+	if label == "" {
+		label = "slack-ws"
+	}
 	return &SocketModeRunner{
+		label:   label,
 		slack:   slackClient,
 		dialer:  websocket.DefaultDialer,
 		logger:  logger,
@@ -116,7 +127,7 @@ func (r *SocketModeRunner) Run(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
-			r.logger.Printf("[slack-ws] disconnected: %v (reconnecting in %s)", err, backoff)
+			r.logger.Printf("[%s] disconnected: %v (reconnecting in %s)", r.label, err, backoff)
 		}
 		timer := time.NewTimer(backoff)
 		select {
@@ -183,19 +194,19 @@ func (r *SocketModeRunner) runOnce(ctx context.Context) (bool, error) {
 
 		switch env.Type {
 		case "hello":
-			r.logger.Printf("[slack-ws] socket mode connected")
+			r.logger.Printf("[%s] socket mode connected", r.label)
 		case "disconnect":
-			r.logger.Printf("[slack-ws] disconnect frame received (reason=%q), reconnecting", env.Reason)
+			r.logger.Printf("[%s] disconnect frame received (reason=%q), reconnecting", r.label, env.Reason)
 			return true, nil
 		case "events_api":
 			var wrapper EventsAPIWrapper
 			if err := json.Unmarshal(env.Payload, &wrapper); err != nil {
-				r.logger.Printf("[slack-ws] ignore malformed events_api wrapper: %v", err)
+				r.logger.Printf("[%s] ignore malformed events_api wrapper: %v", r.label, err)
 				continue
 			}
 			var ev SlackEvent
 			if err := json.Unmarshal(wrapper.Event, &ev); err != nil {
-				r.logger.Printf("[slack-ws] ignore malformed inner event: %v", err)
+				r.logger.Printf("[%s] ignore malformed inner event: %v", r.label, err)
 				continue
 			}
 			if r.onEvent != nil {

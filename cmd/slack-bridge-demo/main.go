@@ -25,6 +25,7 @@ func main() {
 func run() int {
 	var (
 		envFile           string
+		botAppsFile       string
 		enrollCode        string
 		listConversations bool
 		backfill          int
@@ -33,6 +34,7 @@ func run() int {
 	)
 
 	flag.StringVar(&envFile, "env-file", "", "Path to env file (default: ~/.gian-slack-bridge.env if present)")
+	flag.StringVar(&botAppsFile, "bot-apps-file", "", "Path to JSON file with per-bot native Slack Apps (default: ~/.gian-slack-bridge-bots.json if present)")
 	flag.StringVar(&enrollCode, "enroll", "", "Enroll a new bridge device once using a Gian-IM invite/enrollment code")
 	flag.BoolVar(&listConversations, "list-conversations", false, "List Gian-IM conversations and Slack channels, then exit")
 	flag.IntVar(&backfill, "backfill", -1, "Backfill the latest N main-timeline messages (+ thread replies) per mapped conversation on startup")
@@ -63,6 +65,29 @@ func run() int {
 	}
 	if autoChannels {
 		cfg.AutoChannels = true
+	}
+
+	resolvedBotAppsFile := strings.TrimSpace(botAppsFile)
+	if resolvedBotAppsFile != "" {
+		resolvedBotAppsFile = slackbridge.ExpandPath(resolvedBotAppsFile)
+		apps, err := slackbridge.LoadBotAppsFile(resolvedBotAppsFile)
+		if err != nil {
+			logger.Printf("error loading bot apps file: %v", err)
+			return 1
+		}
+		cfg.BotAppsFile = resolvedBotAppsFile
+		cfg.BotApps = apps
+	} else if cfg.BotAppsFile == "" {
+		defaultBotApps := slackbridge.DefaultBotAppsFile()
+		if _, err := os.Stat(defaultBotApps); err == nil {
+			apps, err := slackbridge.LoadBotAppsFile(defaultBotApps)
+			if err != nil {
+				logger.Printf("error loading default bot apps file %s: %v", defaultBotApps, err)
+				return 1
+			}
+			cfg.BotAppsFile = defaultBotApps
+			cfg.BotApps = apps
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

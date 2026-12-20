@@ -4,6 +4,7 @@ package slack
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -15,8 +16,21 @@ import (
 const (
 	DefaultSlackAPIBaseURL = "https://slack.com/api"
 	DefaultStateDirName    = ".gian-slack-bridge"
+	DefaultBotAppsFileName = ".gian-slack-bridge-bots.json"
 	DefaultDeviceLabel     = "gian-slack-bridge"
 )
+
+// BotAppConfig describes an optional dedicated native Slack App for a specific Gian-IM bot.
+type BotAppConfig struct {
+	GianMemberID     string `json:"gian_member_id"`
+	DisplayName      string `json:"display_name"`
+	SlackAppID       string `json:"slack_app_id"`
+	SlackBotUserID   string `json:"slack_bot_user_id"`
+	SlackBotID       string `json:"slack_bot_id"`
+	SlackDMChannelID string `json:"slack_dm_channel_id"`
+	SlackBotToken    string `json:"slack_bot_token"`
+	SlackAppToken    string `json:"slack_app_token"`
+}
 
 // Config holds runtime configuration for the Gian-IM <-> Slack bridge.
 type Config struct {
@@ -35,6 +49,11 @@ type Config struct {
 	ChannelMap   map[string]string
 	AutoChannels bool
 	Backfill     int
+
+	// BotAppsFile is the optional JSON file path defining per-bot native Slack Apps.
+	BotAppsFile string
+	// BotApps holds configured per-bot native Slack Apps for hybrid mode.
+	BotApps []BotAppConfig
 }
 
 // DefaultStateDir returns ~/.gian-slack-bridge (or .gian-slack-bridge if home cannot be resolved).
@@ -44,6 +63,15 @@ func DefaultStateDir() string {
 		return DefaultStateDirName
 	}
 	return filepath.Join(home, DefaultStateDirName)
+}
+
+// DefaultBotAppsFile returns ~/.gian-slack-bridge-bots.json (or .gian-slack-bridge-bots.json if home cannot be resolved).
+func DefaultBotAppsFile() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return DefaultBotAppsFileName
+	}
+	return filepath.Join(home, DefaultBotAppsFileName)
 }
 
 // ExpandPath expands a leading "~/" to the user's home directory.
@@ -174,7 +202,61 @@ func LoadConfig(envFile string) (Config, error) {
 		cfg.Backfill = n
 	}
 
+	if rawBotAppsFile := get("SLACK_BOT_APPS_FILE"); rawBotAppsFile != "" {
+		cfg.BotAppsFile = ExpandPath(rawBotAppsFile)
+		apps, err := LoadBotAppsFile(cfg.BotAppsFile)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.BotApps = apps
+	}
+
 	return cfg, nil
+}
+
+// LoadBotAppsFile reads and validates a JSON array of per-bot Slack App configurations.
+func LoadBotAppsFile(path string) ([]BotAppConfig, error) {
+	path = ExpandPath(path)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read bot apps file %s: %w", path, err)
+	}
+	var apps []BotAppConfig
+	if err := json.Unmarshal(raw, &apps); err != nil {
+		return nil, fmt.Errorf("parse bot apps file %s: %w", path, err)
+	}
+	seen := make(map[string]struct{}, len(apps))
+	for i := range apps {
+		apps[i].GianMemberID = strings.TrimSpace(apps[i].GianMemberID)
+		apps[i].DisplayName = strings.TrimSpace(apps[i].DisplayName)
+		apps[i].SlackAppID = strings.TrimSpace(apps[i].SlackAppID)
+		apps[i].SlackBotUserID = strings.TrimSpace(apps[i].SlackBotUserID)
+		apps[i].SlackBotID = strings.TrimSpace(apps[i].SlackBotID)
+		apps[i].SlackDMChannelID = strings.TrimSpace(apps[i].SlackDMChannelID)
+		apps[i].SlackBotToken = strings.TrimSpace(apps[i].SlackBotToken)
+		apps[i].SlackAppToken = strings.TrimSpace(apps[i].SlackAppToken)
+		if err := validateBotAppConfig(i, apps[i], seen); err != nil {
+			return nil, fmt.Errorf("bot apps file %s: %w", path, err)
+		}
+	}
+	return apps, nil
+}
+
+func validateBotAppConfig(idx int, app BotAppConfig, seen map[string]struct{}) error {
+	if app.GianMemberID == "" {
+		return fmt.Errorf("bot_apps[%d]: missing gian_member_id", idx)
+	}
+	if _, dup := seen[app.GianMemberID]; dup {
+		return fmt.Errorf("bot_apps[%d]: duplicate gian_member_id %q", idx, app.GianMemberID)
+	}
+	seen[app.GianMemberID] = struct{}{}
+	if app.SlackBotToken == "" {
+		return fmt.Errorf("bot_apps[%d] (%s): missing slack_bot_token", idx, app.GianMemberID)
+	}
+	if app.SlackAppToken == "" {
+		return fmt.Errorf("bot_apps[%d] (%s): missing slack_app_token", idx, app.GianMemberID)
+	}
+	return nil
 }
 
 // ParseChannelMap parses "gian_conv_id=slack_chan_id,..." pairs.
@@ -220,13 +302,19 @@ func (c Config) Validate() error {
 	if c.Backfill < 0 {
 		return errors.New("backfill count must be non-negative")
 	}
+	seen := make(map[string]struct{}, len(c.BotApps))
+	for i, app := range c.BotApps {
+		if err := validateBotAppConfig(i, app, seen); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 // RedactedSummary returns a safe log string that never exposes tokens or secrets.
 func (c Config) RedactedSummary() string {
 	return fmt.Sprintf(
-		"gian_im_url=%q state_dir=%q owner_user_id=%q user_token_set=%t channel_map_entries=%d auto_channels=%t backfill=%d",
+		"gian_im_url=%q state_dir=%q owner_user_id=%q user_token_set=%t channel_map_entries=%d auto_channels=%t backfill=%d bot_apps=%d",
 		c.GianIMURL,
 		c.StateDir,
 		c.SlackOwnerUserID,
@@ -234,5 +322,6 @@ func (c Config) RedactedSummary() string {
 		len(c.ChannelMap),
 		c.AutoChannels,
 		c.Backfill,
+		len(c.BotApps),
 	)
 }

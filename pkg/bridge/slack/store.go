@@ -57,8 +57,9 @@ const (
 	OriginGian  = "gian"
 	OriginSlack = "slack"
 
-	TokenKindBot  = "bot"
-	TokenKindUser = "user"
+	TokenKindBot          = "bot"
+	TokenKindUser         = "user"
+	TokenKindBotAppPrefix = "bot:"
 
 	SyncKeyLastEventSeq = "last_event_seq"
 )
@@ -184,7 +185,8 @@ func (s *Store) ListChannelMaps() ([]ChannelMapping, error) {
 	return out, rows.Err()
 }
 
-// PutMessageMap inserts a message mapping if not already present.
+// PutMessageMap inserts a message mapping if not already present, or updates it when
+// the conversation has been remapped to a different Slack channel (e.g. #dm-xxx -> native D...).
 func (s *Store) PutMessageMap(m MessageMapping) error {
 	if m.CreatedAt == "" {
 		m.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -197,11 +199,23 @@ func (s *Store) PutMessageMap(m MessageMapping) error {
 		deletedInt = 1
 	}
 	_, err := s.db.Exec(
-		`INSERT OR IGNORE INTO message_map (
+		`INSERT INTO message_map (
 			gian_msg_id, gian_conv_id, gian_root_id,
 			slack_channel_id, slack_ts, slack_thread_ts,
 			origin, slack_token_kind, last_body, deleted, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(gian_msg_id) DO UPDATE SET
+			gian_conv_id = excluded.gian_conv_id,
+			gian_root_id = excluded.gian_root_id,
+			slack_channel_id = excluded.slack_channel_id,
+			slack_ts = excluded.slack_ts,
+			slack_thread_ts = excluded.slack_thread_ts,
+			origin = excluded.origin,
+			slack_token_kind = excluded.slack_token_kind,
+			last_body = excluded.last_body,
+			deleted = excluded.deleted,
+			created_at = excluded.created_at
+		WHERE message_map.slack_channel_id != excluded.slack_channel_id`,
 		m.GianMsgID, m.GianConvID, m.GianRootID,
 		m.SlackChannelID, m.SlackTS, m.SlackThreadTS,
 		m.Origin, m.SlackTokenKind, m.LastBody, deletedInt, m.CreatedAt,
@@ -235,6 +249,19 @@ func (s *Store) GetMessageByGianID(gianMsgID string) (MessageMapping, bool, erro
 		        origin, slack_token_kind, last_body, deleted, created_at
 		 FROM message_map WHERE gian_msg_id = ?`,
 		gianMsgID,
+	)
+	return scanMessageMapping(row)
+}
+
+// GetMessageByGianIDInChannel looks up a message mapping by Gian-IM message ID scoped to a
+// specific Slack channel ID, avoiding collisions with stale mappings from a previous channel.
+func (s *Store) GetMessageByGianIDInChannel(gianMsgID, slackChannelID string) (MessageMapping, bool, error) {
+	row := s.db.QueryRow(
+		`SELECT gian_msg_id, gian_conv_id, gian_root_id,
+		        slack_channel_id, slack_ts, slack_thread_ts,
+		        origin, slack_token_kind, last_body, deleted, created_at
+		 FROM message_map WHERE gian_msg_id = ? AND slack_channel_id = ?`,
+		gianMsgID, slackChannelID,
 	)
 	return scanMessageMapping(row)
 }
