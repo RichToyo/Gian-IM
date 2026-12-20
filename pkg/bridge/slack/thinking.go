@@ -99,6 +99,15 @@ func (b *Bridge) thinkingEmoji() string {
 	return v
 }
 
+// doneEmoji returns the active Slack shortcode for completion reactions, or "" when disabled.
+func (b *Bridge) doneEmoji() string {
+	v := NormalizeDoneEmoji(b.cfg.DoneEmoji)
+	if v == "off" || v == "none" {
+		return ""
+	}
+	return v
+}
+
 func (b *Bridge) slackClientForBot(botMemberID string) *SlackClient {
 	if ba := b.botAppByGianID(botMemberID); ba != nil && ba.client != nil {
 		return ba.client
@@ -466,6 +475,28 @@ func (b *Bridge) removeThinkingReaction(ctx context.Context, entry *thinkingEntr
 	}
 }
 
+func (b *Bridge) addDoneReaction(ctx context.Context, entry *thinkingEntry) {
+	emoji := b.doneEmoji()
+	if emoji == "" || entry == nil || entry.SlackChannelID == "" || entry.SlackTS == "" {
+		return
+	}
+	client := b.slackClientForBot(entry.BotMemberID)
+	err := client.AddReaction(ctx, entry.SlackChannelID, entry.SlackTS, emoji, false)
+	if err != nil {
+		var apiErr *SlackAPIError
+		if errors.As(err, &apiErr) && apiErr.Code == "not_in_channel" {
+			if ba := b.botAppByGianID(entry.BotMemberID); ba != nil && ba.cfg.SlackBotUserID != "" {
+				b.ensureBotInvited(ctx, entry.SlackChannelID, ba.cfg.SlackBotUserID)
+				err = client.AddReaction(ctx, entry.SlackChannelID, entry.SlackTS, emoji, false)
+			}
+		}
+	}
+	if err != nil {
+		b.logger.Printf("[bridge] warning: add done reaction :%s: for bot=%s on %s/%s failed: %v",
+			emoji, entry.BotMemberID, entry.SlackChannelID, entry.SlackTS, err)
+	}
+}
+
 func (b *Bridge) stopThinking(ctx context.Context, convID, rootID, botMemberID string) {
 	if convID == "" || botMemberID == "" {
 		return
@@ -506,6 +537,7 @@ func (b *Bridge) stopThinking(ctx context.Context, convID, rootID, botMemberID s
 
 	for _, entry := range toRemove {
 		b.clearThinkingIndicator(ctx, entry)
+		b.addDoneReaction(ctx, entry)
 	}
 }
 

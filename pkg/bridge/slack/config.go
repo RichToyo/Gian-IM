@@ -20,6 +20,7 @@ const (
 	DefaultDeviceLabel           = "gian-slack-bridge"
 	DefaultThinkingEmoji         = "gian_thinking"
 	DefaultFallbackThinkingEmoji = "hourglass_flowing_sand"
+	DefaultDoneEmoji             = "white_check_mark"
 )
 
 // BotAppConfig describes an optional dedicated native Slack App for a specific Gian-IM bot.
@@ -60,17 +61,33 @@ type Config struct {
 	// ThinkingEmoji is the Slack emoji shortcode (without surrounding ':') used for
 	// the dynamic bot working/thinking indicator. Special values "off" or "none" disable it.
 	ThinkingEmoji string
+
+	// DoneEmoji is the Slack emoji shortcode (without surrounding ':') added as a
+	// completion reaction on the owner's message when a bot finishes replying.
+	// Special values "off" or "none" disable it.
+	DoneEmoji string
 }
 
 // NormalizeThinkingEmoji trims whitespace and optional leading/trailing ':' characters
 // from a thinking emoji setting. Empty input defaults to DefaultThinkingEmoji;
 // "off" or "none" (case-insensitive) normalize to "off".
 func NormalizeThinkingEmoji(raw string) string {
+	return normalizeEmojiSetting(raw, DefaultThinkingEmoji)
+}
+
+// NormalizeDoneEmoji trims whitespace and optional leading/trailing ':' characters
+// from a done emoji setting. Empty input defaults to DefaultDoneEmoji;
+// "off" or "none" (case-insensitive) normalize to "off".
+func NormalizeDoneEmoji(raw string) string {
+	return normalizeEmojiSetting(raw, DefaultDoneEmoji)
+}
+
+func normalizeEmojiSetting(raw, defaultVal string) string {
 	v := strings.TrimSpace(raw)
 	v = strings.Trim(v, ":")
 	v = strings.TrimSpace(v)
 	if v == "" {
-		return DefaultThinkingEmoji
+		return defaultVal
 	}
 	if strings.EqualFold(v, "off") || strings.EqualFold(v, "none") {
 		return "off"
@@ -189,6 +206,7 @@ func LoadConfig(envFile string) (Config, error) {
 		DeviceLabel:      get("GIAN_DEVICE_LABEL"),
 		ChannelMap:       make(map[string]string),
 		ThinkingEmoji:    NormalizeThinkingEmoji(get("SLACK_THINKING_EMOJI")),
+		DoneEmoji:        NormalizeDoneEmoji(get("SLACK_DONE_EMOJI")),
 	}
 
 	if cfg.SlackAPIBaseURL == "" {
@@ -337,7 +355,7 @@ func (c Config) Validate() error {
 // RedactedSummary returns a safe log string that never exposes tokens or secrets.
 func (c Config) RedactedSummary() string {
 	return fmt.Sprintf(
-		"gian_im_url=%q state_dir=%q owner_user_id=%q user_token_set=%t channel_map_entries=%d auto_channels=%t backfill=%d bot_apps=%d thinking_emoji=%q",
+		"gian_im_url=%q state_dir=%q owner_user_id=%q user_token_set=%t channel_map_entries=%d auto_channels=%t backfill=%d bot_apps=%d thinking_emoji=%q done_emoji=%q",
 		c.GianIMURL,
 		c.StateDir,
 		c.SlackOwnerUserID,
@@ -347,5 +365,6 @@ func (c Config) RedactedSummary() string {
 		c.Backfill,
 		len(c.BotApps),
 		NormalizeThinkingEmoji(c.ThinkingEmoji),
+		NormalizeDoneEmoji(c.DoneEmoji),
 	)
 }
