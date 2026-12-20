@@ -191,9 +191,16 @@ func (s *SQLBackend) GetMember(ctx context.Context, companyID, memberID string) 
 	var member Member
 	var avatar, role sql.NullString
 	err := s.DB.QueryRowContext(ctx, `SELECT m.id,m.kind,m.handle,m.display_name,m.avatar_url,LOWER(COALESCE(r.role, wi.role)),m.status
-		FROM company_member_roles r JOIN members m ON m.id=r.member_id
-		LEFT JOIN web_identities wi ON wi.company_id=r.company_id AND wi.member_id=m.id
-		WHERE r.company_id=? AND m.id=?`, companyID, memberID).
+		FROM members m
+		LEFT JOIN company_member_roles r ON r.member_id=m.id AND r.company_id=?
+		LEFT JOIN web_identities wi ON wi.company_id=? AND wi.member_id=m.id
+		WHERE m.id=? AND (
+			r.member_id IS NOT NULL
+			OR (m.kind='bot' AND EXISTS (
+				SELECT 1 FROM company_member_roles ro
+				WHERE ro.company_id=? AND ro.member_id=m.owner_member_id
+			))
+		)`, companyID, companyID, memberID, companyID).
 		Scan(&member.ID, &member.Kind, &member.Handle, &member.DisplayName, &avatar, &role, &member.Status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Member{}, ErrNotFound
@@ -217,7 +224,16 @@ func (s *SQLBackend) OffboardMember(ctx context.Context, companyID, actorID, mem
 	defer tx.Rollback()
 	var status string
 	var role sql.NullString
-	err = tx.QueryRowContext(ctx, `SELECT m.status,r.role FROM members m JOIN company_member_roles r ON r.member_id=m.id AND r.company_id=? WHERE m.id=? FOR UPDATE`, companyID, memberID).Scan(&status, &role)
+	err = tx.QueryRowContext(ctx, `SELECT m.status,r.role
+		FROM members m
+		LEFT JOIN company_member_roles r ON r.member_id=m.id AND r.company_id=?
+		WHERE m.id=? AND (
+			r.member_id IS NOT NULL
+			OR (m.kind='bot' AND EXISTS (
+				SELECT 1 FROM company_member_roles ro
+				WHERE ro.company_id=? AND ro.member_id=m.owner_member_id
+			))
+		) FOR UPDATE`, companyID, memberID, companyID).Scan(&status, &role)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}

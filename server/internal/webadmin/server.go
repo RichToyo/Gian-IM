@@ -295,7 +295,7 @@ func (s *Server) route(r *http.Request, identity Identity) (int, any, error) {
 			if err := s.deps.Backend.OffboardMember(r.Context(), identity.CompanyID, identity.MemberID, parts[1]); err != nil {
 				return nil, err
 			}
-			if s.deps.Sessions != nil {
+			if s.deps.Sessions != nil && member.Kind != "bot" {
 				if err := s.deps.Sessions.RevokeMemberSessions(r.Context(), identity.CompanyID, parts[1]); err != nil {
 					return nil, err
 				}

@@ -372,3 +372,142 @@ func TestMySQLAdminConsoleV1EndToEnd(t *testing.T) {
 		t.Fatalf("expected device_push_tokens row deleted on revoke, count=%d err=%v", rawTokenCount, err)
 	}
 }
+
+func TestMySQLOffboardBot(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("GIAN_IM_TEST_MYSQL_DSN"))
+	if dsn == "" {
+		t.Skip("GIAN_IM_TEST_MYSQL_DSN not set; skipping real MySQL 8.0 bot offboard integration test")
+	}
+	ctx := context.Background()
+	conn, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer conn.Close()
+
+	if err := db.Migrate(ctx, conn); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	suffix := strings.ReplaceAll(time.Now().UTC().Format("150405.000000"), ".", "")
+	companyA := "co_bot_a_" + suffix
+	companyB := "co_bot_b_" + suffix
+	ownerA := "mem_owner_a_" + suffix
+	ownerB := "mem_owner_b_" + suffix
+	deviceA := "dev_bot_a_" + suffix
+	deviceB := "dev_bot_b_" + suffix
+	botA := "mem_bot_a_" + suffix
+	botB := "mem_bot_b_" + suffix
+	botAHandle := "bot_a_" + suffix
+	botBHandle := "bot_b_" + suffix
+	ownerAHandle := "owner_a_" + suffix
+
+	mustExec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := conn.ExecContext(ctx, query, args...); err != nil {
+			t.Fatalf("exec %q: %v", query, err)
+		}
+	}
+
+	mustExec(`INSERT INTO web_companies(id, name, normalized_name) VALUES(?,?,?),(?,?,?)`,
+		companyA, "BotCo A "+suffix, "botco a "+suffix,
+		companyB, "BotCo B "+suffix, "botco b "+suffix,
+	)
+	mustExec(`INSERT INTO members(id, kind, handle, display_name, status) VALUES(?, 'human', ?, 'Owner A', 'active'), (?, 'human', ?, 'Owner B', 'active')`,
+		ownerA, ownerAHandle,
+		ownerB, "owner_b_"+suffix,
+	)
+	mustExec(`INSERT INTO company_member_roles(company_id, member_id, role) VALUES(?, ?, 'Owner'), (?, ?, 'Owner')`,
+		companyA, ownerA,
+		companyB, ownerB,
+	)
+	mustExec(`INSERT INTO trusted_devices(id, member_id, device_label, platform, public_key, status) VALUES(?, ?, 'Host A', 'macos', ?, 'active'), (?, ?, 'Host B', 'macos', ?, 'active')`,
+		deviceA, ownerA, "pk_a_"+suffix,
+		deviceB, ownerB, "pk_b_"+suffix,
+	)
+	// Bots deliberately do NOT have rows in company_member_roles; they belong to their owner's company via owner_member_id.
+	mustExec(`INSERT INTO members(id, kind, handle, display_name, status, owner_member_id, host_device_id, host_label) VALUES(?, 'bot', ?, 'PA Bot A', 'active', ?, ?, 'Host A'), (?, 'bot', ?, 'PA Bot B', 'active', ?, ?, 'Host B')`,
+		botA, botAHandle, ownerA, deviceA,
+		botB, botBHandle, ownerB, deviceB,
+	)
+
+	sqlBackend := NewSQLBackend(conn)
+	srv := NewServer(Deps{
+		Backend: sqlBackend,
+		Authenticate: func(*http.Request) (Identity, error) {
+			return Identity{Authenticated: true, CompanyID: companyA, MemberID: ownerA, SessionID: "sess-bot-1", Role: RoleOwner}, nil
+		},
+		CheckWrite: func(*http.Request, Identity) error { return nil },
+		VerifyTOTP: func(context.Context, Identity, string) error { return nil },
+	})
+
+	doReq := func(method, path string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		var reader io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			reader = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Cross-company bot offboard MUST return 404 NOT_FOUND and leave it active.
+	requireStatus(t, doReq("POST", "/v1/web/admin/members/"+botB+"/offboard", OffboardRequest{
+		TOTPCode:      "123456",
+		ConfirmHandle: botBHandle,
+	}), http.StatusNotFound)
+	var botBStatus string
+	if err := conn.QueryRowContext(ctx, `SELECT status FROM members WHERE id=?`, botB).Scan(&botBStatus); err != nil || botBStatus != "active" {
+		t.Fatalf("cross-company bot status=%q err=%v want active", botBStatus, err)
+	}
+
+	// 2. Owner cannot offboard themselves (409 Conflict).
+	requireStatus(t, doReq("POST", "/v1/web/admin/members/"+ownerA+"/offboard", OffboardRequest{
+		TOTPCode:      "123456",
+		ConfirmHandle: ownerAHandle,
+	}), http.StatusConflict)
+
+	// 3. Company bot offboard MUST return 200 OK, mark bot offboarded with offboarded_at, and record audit event.
+	rec := doReq("POST", "/v1/web/admin/members/"+botA+"/offboard", OffboardRequest{
+		TOTPCode:      "123456",
+		ConfirmHandle: botAHandle,
+	})
+	requireStatus(t, rec, http.StatusOK)
+
+	var botAStatus string
+	var offboardedAt *time.Time
+	if err := conn.QueryRowContext(ctx, `SELECT status, offboarded_at FROM members WHERE id=?`, botA).Scan(&botAStatus, &offboardedAt); err != nil {
+		t.Fatalf("query offboarded bot: %v", err)
+	}
+	if botAStatus != "offboarded" || offboardedAt == nil {
+		t.Fatalf("expected bot status=offboarded and non-nil offboarded_at, got status=%q offboarded_at=%v", botAStatus, offboardedAt)
+	}
+
+	// 4. ListBots reflects the offboarded status.
+	botsResp := decodeResponse[BotsResponse](t, doReq("GET", "/v1/web/admin/bots", nil))
+	if len(botsResp.Bots) != 1 || botsResp.Bots[0].Member.ID != botA || botsResp.Bots[0].Member.Status != "offboarded" {
+		t.Fatalf("unexpected bots list after offboard: %+v", botsResp.Bots)
+	}
+
+	// 5. Audit log contains the successful member.offboarded event for botA.
+	auditResp := decodeResponse[AuditResponse](t, doReq("GET", "/v1/web/admin/audit?action=member.offboarded", nil))
+	foundAudit := false
+	for _, ev := range auditResp.Events {
+		if ev.Action == "member.offboarded" && ev.TargetType != nil && *ev.TargetType == "member" && ev.TargetID != nil && *ev.TargetID == botA && ev.Result == "success" {
+			foundAudit = true
+			break
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected member.offboarded success audit event for %s, got %+v", botA, auditResp.Events)
+	}
+
+	// 6. Re-offboarding an already-offboarded bot returns 409 Conflict.
+	requireStatus(t, doReq("POST", "/v1/web/admin/members/"+botA+"/offboard", OffboardRequest{
+		TOTPCode:      "123456",
+		ConfirmHandle: botAHandle,
+	}), http.StatusConflict)
+}

@@ -307,6 +307,31 @@ func TestOffboardProtectionsAndSuccess(t *testing.T) {
 	}
 }
 
+func TestOffboardBotSuccessAndProtections(t *testing.T) {
+	f := newFixture(t)
+	f.backend.Bots["company-b"] = []Bot{{Member: Member{ID: "bot-b", Kind: "bot", Handle: "otherbot", DisplayName: "OtherBot", Status: "active"}, OwnerMemberID: "owner-b"}}
+
+	// Cross-company bot returns 404 and remains active.
+	requireStatus(t, f.request(t, "POST", "/v1/web/admin/members/bot-b/offboard", OffboardRequest{TOTPCode: "123456", ConfirmHandle: "otherbot"}), http.StatusNotFound)
+	if f.backend.Bots["company-b"][0].Member.Status != "active" {
+		t.Fatal("cross-company bot changed")
+	}
+
+	// Wrong confirm_handle returns 400.
+	requireStatus(t, f.request(t, "POST", "/v1/web/admin/members/bot-1/offboard", OffboardRequest{TOTPCode: "123456", ConfirmHandle: "wrong"}), http.StatusBadRequest)
+
+	// Valid bot offboard succeeds with 200 OK, marks bot offboarded, and records an audit event.
+	requireStatus(t, f.request(t, "POST", "/v1/web/admin/members/bot-1/offboard", OffboardRequest{TOTPCode: "123456", ConfirmHandle: "pa"}), http.StatusOK)
+	if f.backend.Bots["company-a"][0].Member.Status != "offboarded" {
+		t.Fatalf("expected bot-1 offboarded, got %+v", f.backend.Bots["company-a"][0])
+	}
+	if len(f.sessions.revokedMembers) != 0 {
+		t.Fatalf("expected no session revocations for bot, got %+v", f.sessions.revokedMembers)
+	}
+	// Repeat offboard returns 409 Conflict.
+	requireStatus(t, f.request(t, "POST", "/v1/web/admin/members/bot-1/offboard", OffboardRequest{TOTPCode: "123456", ConfirmHandle: "pa"}), http.StatusConflict)
+}
+
 func TestRevokeAllIncludesCurrentCompanyOnly(t *testing.T) {
 	f := newFixture(t)
 	requireStatus(t, f.request(t, "POST", "/v1/web/admin/sessions/revoke-all", TOTPConfirmation{TOTPCode: "123456"}), http.StatusOK)

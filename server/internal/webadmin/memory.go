@@ -168,6 +168,11 @@ func (m *MemoryBackend) getMemberLocked(companyID, memberID string) (Member, err
 			return item.Member, nil
 		}
 	}
+	for _, bot := range m.Bots[companyID] {
+		if bot.Member.ID == memberID {
+			return bot.Member, nil
+		}
+	}
 	return Member{}, ErrNotFound
 }
 
@@ -189,6 +194,15 @@ func (m *MemoryBackend) OffboardMember(_ context.Context, companyID, actorID, me
 		}
 	}
 	if targetIndex < 0 {
+		for i := range m.Bots[companyID] {
+			if m.Bots[companyID][i].Member.ID == memberID {
+				if m.Bots[companyID][i].Member.Status != "active" {
+					return ErrConflict
+				}
+				m.Bots[companyID][i].Member.Status = "offboarded"
+				return nil
+			}
+		}
 		return ErrNotFound
 	}
 	target := &m.Members[companyID][targetIndex]
