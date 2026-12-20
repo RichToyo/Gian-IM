@@ -28,6 +28,7 @@ type SlackChannel struct {
 type PostMessageRequest struct {
 	Channel        string
 	Text           string
+	Blocks         []MarkdownBlock
 	ThreadTS       string
 	ReplyBroadcast bool
 	Username       string
@@ -41,6 +42,7 @@ type UpdateMessageRequest struct {
 	Channel      string
 	TS           string
 	Text         string
+	Blocks       []MarkdownBlock
 	UseUserToken bool
 }
 
@@ -251,6 +253,8 @@ func (c *SlackClient) InviteToConversation(ctx context.Context, channelID, userI
 }
 
 // PostMessage calls chat.postMessage and returns the created Slack message ts and token kind used.
+// It sends both Block Kit markdown blocks and a mrkdwn-formatted text fallback, automatically
+// retrying once without blocks if Slack rejects the blocks payload.
 func (c *SlackClient) PostMessage(ctx context.Context, req PostMessageRequest) (string, string, error) {
 	useUser := req.UseUserToken && c.userToken != ""
 	tokenKind := TokenKindBot
@@ -258,9 +262,18 @@ func (c *SlackClient) PostMessage(ctx context.Context, req PostMessageRequest) (
 		tokenKind = TokenKindUser
 	}
 
+	mrkdwnText := MarkdownToSlackMrkdwn(req.Text)
+	blocks := req.Blocks
+	if len(blocks) == 0 && strings.TrimSpace(req.Text) != "" {
+		blocks = BuildSlackMarkdownBlocks(req.Text)
+	}
+
 	payload := map[string]any{
 		"channel": req.Channel,
-		"text":    req.Text,
+		"text":    mrkdwnText,
+	}
+	if len(blocks) > 0 {
+		payload["blocks"] = blocks
 	}
 	if req.ThreadTS != "" {
 		payload["thread_ts"] = req.ThreadTS
@@ -282,7 +295,13 @@ func (c *SlackClient) PostMessage(ctx context.Context, req PostMessageRequest) (
 	var out struct {
 		TS string `json:"ts"`
 	}
-	if err := c.callJSON(ctx, "chat.postMessage", c.tokenFor(useUser), payload, &out); err != nil {
+	err := c.callJSON(ctx, "chat.postMessage", c.tokenFor(useUser), payload, &out)
+	if err != nil && len(blocks) > 0 && shouldFallbackWithoutBlocks(err, useUser) {
+		delete(payload, "blocks")
+		out.TS = ""
+		err = c.callJSON(ctx, "chat.postMessage", c.tokenFor(useUser), payload, &out)
+	}
+	if err != nil {
 		return "", tokenKind, err
 	}
 	if out.TS == "" {
@@ -291,15 +310,48 @@ func (c *SlackClient) PostMessage(ctx context.Context, req PostMessageRequest) (
 	return out.TS, tokenKind, nil
 }
 
-// UpdateMessage calls chat.update.
+// UpdateMessage calls chat.update with both Block Kit markdown blocks and a mrkdwn fallback,
+// automatically retrying once without blocks if Slack rejects the blocks payload.
 func (c *SlackClient) UpdateMessage(ctx context.Context, req UpdateMessageRequest) error {
 	useUser := req.UseUserToken && c.userToken != ""
+	mrkdwnText := MarkdownToSlackMrkdwn(req.Text)
+	blocks := req.Blocks
+	if len(blocks) == 0 && strings.TrimSpace(req.Text) != "" {
+		blocks = BuildSlackMarkdownBlocks(req.Text)
+	}
+
 	payload := map[string]any{
 		"channel": req.Channel,
 		"ts":      req.TS,
-		"text":    req.Text,
+		"text":    mrkdwnText,
 	}
-	return c.callJSON(ctx, "chat.update", c.tokenFor(useUser), payload, nil)
+	if len(blocks) > 0 {
+		payload["blocks"] = blocks
+	}
+	err := c.callJSON(ctx, "chat.update", c.tokenFor(useUser), payload, nil)
+	if err != nil && len(blocks) > 0 && shouldFallbackWithoutBlocks(err, useUser) {
+		delete(payload, "blocks")
+		err = c.callJSON(ctx, "chat.update", c.tokenFor(useUser), payload, nil)
+	}
+	return err
+}
+
+func shouldFallbackWithoutBlocks(err error, useUser bool) bool {
+	var apiErr *SlackAPIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.Code {
+	case "invalid_blocks", "invalid_blocks_format", "msg_too_long":
+		return true
+	}
+	if strings.Contains(apiErr.Code, "block") {
+		return true
+	}
+	if useUser && (apiErr.Code == "invalid_arguments" || apiErr.Code == "not_allowed_token_type") {
+		return true
+	}
+	return false
 }
 
 // DeleteMessage calls chat.delete, ignoring message_not_found.

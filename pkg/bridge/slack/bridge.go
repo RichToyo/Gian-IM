@@ -1091,14 +1091,15 @@ func (b *Bridge) handleSlackMessageCreated(ctx context.Context, ev SlackEvent) e
 		return nil
 	}
 
-	mentions := ParseMentions(ev.Text, b.allMembers())
+	body := SlackMrkdwnToMarkdown(ev.Text)
+	mentions := ParseMentions(body, b.allMembers())
 	clientMsgID := buildSlackClientMsgID(ev.Channel, ev.TS)
 
 	sent, err := b.gian.SendMessage(ctx, c.SendMessageCmd{
 		ClientMsgID:    clientMsgID,
 		Actor:          b.ownerActor(),
 		ConversationID: gianConvID,
-		Body:           ev.Text,
+		Body:           body,
 		RootID:         gianRootID,
 		AlsoSend:       alsoSend,
 		Mentions:       mentions,
@@ -1117,7 +1118,7 @@ func (b *Bridge) handleSlackMessageCreated(ctx context.Context, ev SlackEvent) e
 		SlackThreadTS:  ev.ThreadTS,
 		Origin:         OriginSlack,
 		SlackTokenKind: TokenKindUser,
-		LastBody:       ev.Text,
+		LastBody:       body,
 	})
 }
 
@@ -1140,7 +1141,8 @@ func (b *Bridge) handleSlackMessageChanged(ctx context.Context, ev SlackEvent) e
 	if err != nil || !ok || mapping.Deleted {
 		return err
 	}
-	if mapping.LastBody == ev.Message.Text {
+	body := SlackMrkdwnToMarkdown(ev.Message.Text)
+	if mapping.LastBody == body {
 		return nil
 	}
 
@@ -1149,11 +1151,11 @@ func (b *Bridge) handleSlackMessageChanged(ctx context.Context, ev SlackEvent) e
 		Actor:          b.ownerActor(),
 		ConversationID: mapping.GianConvID,
 		MessageID:      mapping.GianMsgID,
-		Body:           ev.Message.Text,
+		Body:           body,
 	}); err != nil {
 		return err
 	}
-	return b.store.UpdateMessageBody(mapping.GianMsgID, ev.Message.Text)
+	return b.store.UpdateMessageBody(mapping.GianMsgID, body)
 }
 
 func (b *Bridge) handleSlackMessageDeleted(ctx context.Context, ev SlackEvent) error {
