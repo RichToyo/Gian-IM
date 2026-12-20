@@ -31,6 +31,7 @@ func run() int {
 		backfill          int
 		autoChannels      bool
 		stateDir          string
+		thinkingEmoji     string
 	)
 
 	flag.StringVar(&envFile, "env-file", "", "Path to env file (default: ~/.gian-slack-bridge.env if present)")
@@ -40,6 +41,7 @@ func run() int {
 	flag.IntVar(&backfill, "backfill", -1, "Backfill the latest N main-timeline messages (+ thread replies) per mapped conversation on startup")
 	flag.BoolVar(&autoChannels, "auto-channels", false, "Auto-create or reuse private Slack channels for unmapped Gian-IM conversations")
 	flag.StringVar(&stateDir, "state-dir", "", "Override GIAN_BRIDGE_STATE_DIR (default: ~/.gian-slack-bridge)")
+	flag.StringVar(&thinkingEmoji, "thinking-emoji", "", "Slack emoji shortcode for bot working/thinking indicator (default: gian_thinking; 'off' or 'none' disables)")
 	flag.Parse()
 
 	logger := log.New(os.Stderr, "", log.LstdFlags)
@@ -65,6 +67,9 @@ func run() int {
 	}
 	if autoChannels {
 		cfg.AutoChannels = true
+	}
+	if strings.TrimSpace(thinkingEmoji) != "" {
+		cfg.ThinkingEmoji = slackbridge.NormalizeThinkingEmoji(thinkingEmoji)
 	}
 
 	resolvedBotAppsFile := strings.TrimSpace(botAppsFile)

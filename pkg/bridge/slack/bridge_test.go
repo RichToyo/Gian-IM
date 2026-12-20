@@ -676,6 +676,7 @@ func TestBidirectionalBridgeEndToEnd(t *testing.T) {
 		SlackAPIBaseURL:  mockSlack.apiURL(),
 		GianIMURL:        gianSrv.URL,
 		ChannelMap:       map[string]string{conv.ID: slackChanID},
+		ThinkingEmoji:    "off",
 	}
 
 	bridge, err := New(cfg, Dependencies{

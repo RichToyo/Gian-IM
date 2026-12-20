@@ -85,6 +85,13 @@ type Bridge struct {
 
 	slackDedupMu sync.Mutex
 	slackDedup   map[string]time.Time
+
+	thinkingMu      sync.Mutex
+	thinkingActive  map[thinkingKey]*thinkingEntry
+	latestOwnerMsgs map[ownerMsgScopeKey]ownerSlackMsg
+	convMetaCache   map[string]convMetaCacheEntry
+	thinkingTTL     time.Duration
+	thinkingGen     uint64
 }
 
 // New constructs a Bridge with explicit dependencies.
@@ -102,6 +109,7 @@ func New(cfg Config, deps Dependencies) (*Bridge, error) {
 	if logger == nil {
 		logger = log.Default()
 	}
+	cfg.ThinkingEmoji = NormalizeThinkingEmoji(cfg.ThinkingEmoji)
 	b := &Bridge{
 		cfg:             cfg,
 		gian:            deps.GianClient,
@@ -119,6 +127,10 @@ func New(cfg Config, deps Dependencies) (*Bridge, error) {
 		botAppsByDMChan: make(map[string]*botAppRuntime),
 		invitedBots:     make(map[string]bool),
 		slackDedup:      make(map[string]time.Time),
+		thinkingActive:  make(map[thinkingKey]*thinkingEntry),
+		latestOwnerMsgs: make(map[ownerMsgScopeKey]ownerSlackMsg),
+		convMetaCache:   make(map[string]convMetaCacheEntry),
+		thinkingTTL:     DefaultThinkingTTL,
 	}
 	if b.owner.ID != "" {
 		b.members[b.owner.ID] = b.owner
@@ -221,8 +233,9 @@ func NewFromConfig(ctx context.Context, cfg Config, logger *log.Logger) (*Bridge
 	return b, nil
 }
 
-// Close closes the bridge's mapping database.
+// Close stops active thinking timers and closes the bridge's mapping database.
 func (b *Bridge) Close() error {
+	b.stopAllThinkingTimers()
 	if b.store != nil {
 		return b.store.Close()
 	}
@@ -745,7 +758,7 @@ func (b *Bridge) Backfill(ctx context.Context, limit int) error {
 			live = live[len(live)-limit:]
 		}
 		for _, root := range live {
-			if err := b.mirrorGianMessage(ctx, root); err != nil {
+			if err := b.mirrorGianMessage(ctx, root, false); err != nil {
 				return fmt.Errorf("backfill message %s: %w", root.ID, err)
 			}
 			replies, err := b.gian.ListMessages(ctx, cm.GianConvID, root.ID)
@@ -761,7 +774,7 @@ func (b *Bridge) Backfill(ctx context.Context, limit int) error {
 			}
 			sortMessagesChronological(liveReplies)
 			for _, reply := range liveReplies {
-				if err := b.mirrorGianMessage(ctx, reply); err != nil {
+				if err := b.mirrorGianMessage(ctx, reply, false); err != nil {
 					return fmt.Errorf("backfill reply %s: %w", reply.ID, err)
 				}
 			}
@@ -980,7 +993,7 @@ func (b *Bridge) handleGianEvent(ctx context.Context, ev c.Event) error {
 		if err := json.Unmarshal(ev.Payload, &msg); err != nil {
 			return err
 		}
-		return b.mirrorGianMessage(ctx, msg)
+		return b.mirrorGianMessage(ctx, msg, true)
 	case c.MessageUpdated:
 		var msg c.Message
 		if err := json.Unmarshal(ev.Payload, &msg); err != nil {
@@ -1002,6 +1015,8 @@ func (b *Bridge) handleGianEvent(ctx context.Context, ev c.Event) error {
 	case c.MemberUpdated:
 		_ = b.RefreshMembers(ctx)
 		return nil
+	case c.WorkingUpdated:
+		return b.handleGianWorkingUpdated(ctx, ev)
 	case c.ConversationCreated:
 		if b.cfg.AutoChannels || len(b.botAppConfigs()) > 0 {
 			_ = b.EnsureChannels(ctx)
@@ -1012,7 +1027,7 @@ func (b *Bridge) handleGianEvent(ctx context.Context, ev c.Event) error {
 	}
 }
 
-func (b *Bridge) mirrorGianMessage(ctx context.Context, msg c.Message) error {
+func (b *Bridge) mirrorGianMessage(ctx context.Context, msg c.Message, live bool) error {
 	if msg.ID == "" || msg.DeletedAt != nil {
 		return nil
 	}
@@ -1028,7 +1043,7 @@ func (b *Bridge) mirrorGianMessage(ctx context.Context, msg c.Message) error {
 			return err
 		} else if !rootMapped {
 			if rootMsg, err := b.gian.GetMessage(ctx, msg.ConversationID, msg.RootID); err == nil && rootMsg.DeletedAt == nil {
-				if err := b.mirrorGianMessage(ctx, rootMsg); err != nil {
+				if err := b.mirrorGianMessage(ctx, rootMsg, false); err != nil {
 					b.logger.Printf("[bridge] warning: failed to lazily mirror root message %s: %v", msg.RootID, err)
 				}
 			}
@@ -1101,6 +1116,15 @@ func (b *Bridge) mirrorGianMessage(ctx context.Context, msg c.Message) error {
 	if len(msg.Reactions) > 0 {
 		if err := b.syncGianReactionsLocked(ctx, mapping, msg.Reactions); err != nil {
 			b.logger.Printf("[bridge] warning: sync initial reactions for %s failed: %v", msg.ID, err)
+		}
+	}
+
+	if live {
+		isOwner := msg.Sender.Kind == c.Human && b.owner.ID != "" && msg.Sender.ID == b.owner.ID
+		if isOwner {
+			b.onOwnerMessageMirrored(ctx, msg.ConversationID, msg.ID, msg.RootID, slackChannelID, slackTS, msg.Mentions)
+		} else if msg.Sender.Kind == c.Bot || (msg.Sender.ID != "" && msg.Sender.ID != b.owner.ID) {
+			b.stopThinking(ctx, msg.ConversationID, msg.RootID, msg.Sender.ID)
 		}
 	}
 	return nil
@@ -1572,6 +1596,7 @@ func (b *Bridge) handleSlackMessageCreated(ctx context.Context, ev SlackEvent) e
 	}); err != nil {
 		return err
 	}
+	b.onOwnerMessageMirrored(ctx, gianConvID, sent.ID, gianRootID, ev.Channel, ev.TS, mentions)
 	succeeded = true
 	return nil
 }
@@ -1696,6 +1721,9 @@ func (b *Bridge) handleSlackReaction(ctx context.Context, ev SlackEvent, added b
 		return nil
 	}
 	if ev.Item == nil || ev.Item.Type != "message" || ev.Item.Channel == "" || ev.Item.TS == "" {
+		return nil
+	}
+	if b.isManagedThinkingReaction(ev.Item.Channel, ev.Item.TS, ev.Reaction) {
 		return nil
 	}
 	if _, mapped, err := b.store.GianConvForSlack(ev.Item.Channel); err != nil || !mapped {

@@ -14,10 +14,12 @@ import (
 )
 
 const (
-	DefaultSlackAPIBaseURL = "https://slack.com/api"
-	DefaultStateDirName    = ".gian-slack-bridge"
-	DefaultBotAppsFileName = ".gian-slack-bridge-bots.json"
-	DefaultDeviceLabel     = "gian-slack-bridge"
+	DefaultSlackAPIBaseURL       = "https://slack.com/api"
+	DefaultStateDirName          = ".gian-slack-bridge"
+	DefaultBotAppsFileName       = ".gian-slack-bridge-bots.json"
+	DefaultDeviceLabel           = "gian-slack-bridge"
+	DefaultThinkingEmoji         = "gian_thinking"
+	DefaultFallbackThinkingEmoji = "hourglass_flowing_sand"
 )
 
 // BotAppConfig describes an optional dedicated native Slack App for a specific Gian-IM bot.
@@ -54,6 +56,26 @@ type Config struct {
 	BotAppsFile string
 	// BotApps holds configured per-bot native Slack Apps for hybrid mode.
 	BotApps []BotAppConfig
+
+	// ThinkingEmoji is the Slack emoji shortcode (without surrounding ':') used for
+	// the dynamic bot working/thinking indicator. Special values "off" or "none" disable it.
+	ThinkingEmoji string
+}
+
+// NormalizeThinkingEmoji trims whitespace and optional leading/trailing ':' characters
+// from a thinking emoji setting. Empty input defaults to DefaultThinkingEmoji;
+// "off" or "none" (case-insensitive) normalize to "off".
+func NormalizeThinkingEmoji(raw string) string {
+	v := strings.TrimSpace(raw)
+	v = strings.Trim(v, ":")
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return DefaultThinkingEmoji
+	}
+	if strings.EqualFold(v, "off") || strings.EqualFold(v, "none") {
+		return "off"
+	}
+	return v
 }
 
 // DefaultStateDir returns ~/.gian-slack-bridge (or .gian-slack-bridge if home cannot be resolved).
@@ -166,6 +188,7 @@ func LoadConfig(envFile string) (Config, error) {
 		EnrollInviteCode: get("GIAN_ENROLL_INVITE_CODE"),
 		DeviceLabel:      get("GIAN_DEVICE_LABEL"),
 		ChannelMap:       make(map[string]string),
+		ThinkingEmoji:    NormalizeThinkingEmoji(get("SLACK_THINKING_EMOJI")),
 	}
 
 	if cfg.SlackAPIBaseURL == "" {
@@ -314,7 +337,7 @@ func (c Config) Validate() error {
 // RedactedSummary returns a safe log string that never exposes tokens or secrets.
 func (c Config) RedactedSummary() string {
 	return fmt.Sprintf(
-		"gian_im_url=%q state_dir=%q owner_user_id=%q user_token_set=%t channel_map_entries=%d auto_channels=%t backfill=%d bot_apps=%d",
+		"gian_im_url=%q state_dir=%q owner_user_id=%q user_token_set=%t channel_map_entries=%d auto_channels=%t backfill=%d bot_apps=%d thinking_emoji=%q",
 		c.GianIMURL,
 		c.StateDir,
 		c.SlackOwnerUserID,
@@ -323,5 +346,6 @@ func (c Config) RedactedSummary() string {
 		c.AutoChannels,
 		c.Backfill,
 		len(c.BotApps),
+		NormalizeThinkingEmoji(c.ThinkingEmoji),
 	)
 }
