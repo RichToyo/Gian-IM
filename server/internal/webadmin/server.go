@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -23,8 +24,9 @@ import (
 )
 
 type Server struct {
-	deps Deps
-	now  func() time.Time
+	deps     Deps
+	now      func() time.Time
+	backupMu sync.Mutex
 }
 
 func NewServer(deps Deps) *Server {
@@ -36,6 +38,39 @@ func NewServer(deps Deps) *Server {
 	}
 	if deps.NewCode == nil {
 		deps.NewCode = id.NewEnrollmentCode
+	}
+	if strings.TrimSpace(deps.Version) == "" {
+		deps.Version = "v0.1.0"
+	}
+	if strings.TrimSpace(deps.Commit) == "" {
+		deps.Commit = "dev"
+	}
+	if deps.StartedAt.IsZero() {
+		deps.StartedAt = deps.Now().UTC()
+	}
+	if len(deps.EncryptionKey) != 32 {
+		deps.EncryptionKey = DeriveEncryptionKey("")
+	}
+	if strings.TrimSpace(deps.BackupDir) == "" {
+		deps.BackupDir = DefaultBackupDir
+	}
+	if deps.BackupRetention <= 0 {
+		deps.BackupRetention = DefaultBackupRetention
+	}
+	if deps.Limits.WSHeartbeatSeconds <= 0 {
+		deps.Limits.WSHeartbeatSeconds = 25
+	}
+	if deps.Limits.EnrollRateLimitMax <= 0 {
+		deps.Limits.EnrollRateLimitMax = 10
+	}
+	if deps.Limits.EnrollRateLimitWindowSeconds <= 0 {
+		deps.Limits.EnrollRateLimitWindowSeconds = 900
+	}
+	if deps.Limits.AdminLoginMaxAttempts <= 0 {
+		deps.Limits.AdminLoginMaxAttempts = 5
+	}
+	if deps.Limits.AdminLoginWindowSeconds <= 0 {
+		deps.Limits.AdminLoginWindowSeconds = 900
 	}
 	return &Server{deps: deps, now: deps.Now}
 }
@@ -131,6 +166,38 @@ func (s *Server) route(r *http.Request, identity Identity) (int, any, error) {
 	}
 	method := r.Method
 
+	if len(parts) == 2 && parts[0] == "server" && parts[1] == "status" && method == http.MethodGet {
+		return s.handleServerStatus(r)
+	}
+	if len(parts) == 2 && parts[0] == "server" && parts[1] == "logs" && method == http.MethodGet {
+		return s.handleServerLogs(r)
+	}
+	if len(parts) == 2 && parts[0] == "push" && parts[1] == "apns" {
+		switch method {
+		case http.MethodGet:
+			return s.handleGetAPNs(r, identity)
+		case http.MethodPut:
+			return s.handleUpdateAPNs(r, identity)
+		}
+	}
+	if len(parts) == 3 && parts[0] == "push" && parts[1] == "apns" && parts[2] == "test" && method == http.MethodPost {
+		return s.handleTestAPNs(r, identity)
+	}
+	if len(parts) == 1 && parts[0] == "storage" && method == http.MethodGet {
+		return s.handleGetStorage(r, identity)
+	}
+	if len(parts) == 2 && parts[0] == "storage" && parts[1] == "cleanup" && method == http.MethodPost {
+		return s.handleStorageCleanup(r, identity)
+	}
+	if len(parts) == 1 && parts[0] == "backups" {
+		switch method {
+		case http.MethodGet:
+			return s.handleListBackups()
+		case http.MethodPost:
+			return s.handleCreateBackup(r, identity)
+		}
+	}
+
 	if len(parts) == 1 && parts[0] == "members" && method == http.MethodGet {
 		filter, err := memberFilter(r)
 		if err != nil {
@@ -158,6 +225,20 @@ func (s *Server) route(r *http.Request, identity Identity) (int, any, error) {
 		}
 		sessions, err := s.deps.Sessions.ListSessions(r.Context(), identity.CompanyID, parts[1], identity.SessionID)
 		return 200, WebSessionsResponse{Sessions: nonNilSessions(sessions)}, err
+	}
+	if len(parts) == 2 && parts[0] == "devices" && method == http.MethodPatch {
+		var req RenameDeviceRequest
+		if err := decodeJSON(r, &req); err != nil {
+			return 0, nil, err
+		}
+		label := strings.TrimSpace(req.Label)
+		if label == "" || utf8.RuneCountInString(label) > 80 {
+			return 0, nil, fail(400, "VALIDATION_ERROR", "label must contain 1..80 characters.")
+		}
+		return s.mutate(r, identity, "device.renamed", "device", parts[1], map[string]any{"label": label}, func() (any, error) {
+			device, err := s.deps.Backend.RenameDevice(r.Context(), identity.CompanyID, parts[1], label)
+			return DeviceResponse{Device: device}, err
+		})
 	}
 	if len(parts) == 3 && parts[0] == "devices" && parts[2] == "revoke" && method == http.MethodPost {
 		return s.mutate(r, identity, "device.revoked", "device", parts[1], nil, func() (any, error) {
@@ -238,6 +319,22 @@ func (s *Server) route(r *http.Request, identity Identity) (int, any, error) {
 		})
 	}
 
+	if len(parts) == 1 && parts[0] == "conversations" && method == http.MethodGet {
+		kind := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
+		if kind == "" {
+			kind = "all"
+		}
+		if kind != "all" && kind != "channel" && kind != "dm" {
+			return 0, nil, fail(400, "VALIDATION_ERROR", "kind must be all, channel, or dm.")
+		}
+		limit, err := queryLimit(r, 50)
+		if err != nil {
+			return 0, nil, err
+		}
+		convs, next, err := s.deps.Backend.ListConversations(r.Context(), identity.CompanyID, kind, r.URL.Query().Get("cursor"), limit)
+		return 200, AdminConversationsResponse{Conversations: nonNilChannels(convs), NextCursor: next}, err
+	}
+
 	if len(parts) == 1 && parts[0] == "channels" {
 		switch method {
 		case http.MethodGet:
@@ -280,8 +377,12 @@ func (s *Server) route(r *http.Request, identity Identity) (int, any, error) {
 				if err != nil {
 					return nil, err
 				}
-				if channel.Name == nil || req.ConfirmName != *channel.Name {
-					return nil, fail(400, "VALIDATION_ERROR", "confirm_name must exactly match the channel name.")
+				if channel.Name != nil && *channel.Name != "" {
+					if req.ConfirmName != *channel.Name {
+						return nil, fail(400, "VALIDATION_ERROR", "confirm_name must exactly match the channel name.")
+					}
+				} else if req.ConfirmName != channel.ID {
+					return nil, fail(400, "VALIDATION_ERROR", "confirm_name must exactly match the conversation ID.")
 				}
 				if err := s.verifyTOTP(r.Context(), identity, req.TOTPCode); err != nil {
 					return nil, err
@@ -331,6 +432,20 @@ func (s *Server) route(r *http.Request, identity Identity) (int, any, error) {
 		}
 		return s.mutate(r, identity, "bot.external_channels_updated", "bot", parts[1], map[string]any{"allowed": req.Allowed, "pending": true}, func() (any, error) {
 			bot, err := s.deps.Backend.SetBotExternalChannels(r.Context(), identity.CompanyID, parts[1], identity.MemberID, req.Allowed)
+			return BotResponse{Bot: bot}, err
+		})
+	}
+	if len(parts) == 3 && parts[0] == "bots" && parts[2] == "dm-visibility" && method == http.MethodPatch {
+		var req DMVisibilityRequest
+		if err := decodeJSON(r, &req); err != nil {
+			return 0, nil, err
+		}
+		visibility := strings.ToLower(strings.TrimSpace(req.DMVisibility))
+		if visibility != "private" && visibility != "public" {
+			return 0, nil, fail(400, "VALIDATION_ERROR", "dm_visibility must be private or public.")
+		}
+		return s.mutate(r, identity, "bot.dm_visibility_updated", "bot", parts[1], map[string]any{"dm_visibility": visibility}, func() (any, error) {
+			bot, err := s.deps.Backend.SetBotDMVisibility(r.Context(), identity.CompanyID, parts[1], visibility)
 			return BotResponse{Bot: bot}, err
 		})
 	}
@@ -522,6 +637,8 @@ func (s *Server) mutateStatus(r *http.Request, identity Identity, successStatus 
 			targetID = v.Conversation.ID
 		case CreateInviteResponse:
 			targetID = v.Invite.ID
+		case BackupResponse:
+			targetID = v.Backup.ID
 		}
 	}
 	auditErr := s.deps.Backend.AppendAudit(r.Context(), AuditEntry{
@@ -536,6 +653,326 @@ func (s *Server) mutateStatus(r *http.Request, identity Identity, successStatus 
 		return 0, nil, auditErr
 	}
 	return successStatus, response, nil
+}
+
+func decodeOptionalJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20+1))
+	if err != nil {
+		return fail(400, "VALIDATION_ERROR", "The JSON request body could not be read.")
+	}
+	if len(raw) > 1<<20 {
+		return fail(400, "VALIDATION_ERROR", "The JSON request body is too large.")
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
+		return fail(400, "VALIDATION_ERROR", "The JSON request body is invalid.")
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return fail(400, "VALIDATION_ERROR", "The request must contain exactly one JSON object.")
+	}
+	return nil
+}
+
+func (s *Server) handleServerStatus(r *http.Request) (int, any, error) {
+	now := s.now().UTC()
+	uptime := int64(now.Sub(s.deps.StartedAt).Seconds())
+	if uptime < 0 {
+		uptime = 0
+	}
+	var wsStats WSConnections
+	if s.deps.WSStats != nil {
+		wsStats = s.deps.WSStats()
+	}
+	dbStatus := s.deps.Backend.DBStatus(r.Context())
+	overall := "ok"
+	if dbStatus.Status != "ok" {
+		overall = "degraded"
+	}
+	return 200, ServerStatusResponse{
+		Status:        overall,
+		Version:       s.deps.Version,
+		Commit:        s.deps.Commit,
+		UptimeSeconds: uptime,
+		StartedAt:     formatTime(s.deps.StartedAt),
+		WSConnections: wsStats,
+		DB:            dbStatus,
+		Limits:        s.deps.Limits,
+	}, nil
+}
+
+func (s *Server) handleServerLogs(r *http.Request) (int, any, error) {
+	level := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("level")))
+	if level != "" && level != "warn" && level != "error" {
+		return 0, nil, fail(400, "VALIDATION_ERROR", "level must be warn or error.")
+	}
+	limit := DefaultLogQueryLimit
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			return 0, nil, fail(400, "VALIDATION_ERROR", "limit must be an integer.")
+		}
+		if parsed < 1 {
+			parsed = 1
+		}
+		if parsed > MaxLogQueryLimit {
+			parsed = MaxLogQueryLimit
+		}
+		limit = parsed
+	}
+	entries := []ServerLogEntry{}
+	if s.deps.LogBuffer != nil {
+		entries = s.deps.LogBuffer.Entries(level, limit)
+	}
+	return 200, ServerLogsResponse{Entries: entries}, nil
+}
+
+func formatAPNsResponse(cfg APNsStoredConfig, stats APNsStats24h) APNsConfigResponse {
+	env := cfg.Environment
+	if env == "" {
+		env = APNsEnvSandbox
+	}
+	var updatedAt *string
+	if cfg.UpdatedAt != nil {
+		formatted := formatTime(*cfg.UpdatedAt)
+		updatedAt = &formatted
+	}
+	return APNsConfigResponse{
+		Configured:  cfg.Configured,
+		TeamID:      cfg.TeamID,
+		KeyID:       cfg.KeyID,
+		Topic:       cfg.Topic,
+		Environment: env,
+		HasP8Key:    len(cfg.P8KeyEnc) > 0,
+		UpdatedAt:   updatedAt,
+		Stats24h:    stats,
+	}
+}
+
+func (s *Server) handleGetAPNs(r *http.Request, identity Identity) (int, any, error) {
+	cfg, stats, err := s.deps.Backend.GetAPNsConfig(r.Context(), identity.CompanyID)
+	if err != nil {
+		return 0, nil, err
+	}
+	return 200, formatAPNsResponse(cfg, stats), nil
+}
+
+func (s *Server) handleUpdateAPNs(r *http.Request, identity Identity) (int, any, error) {
+	var req UpdateAPNsRequest
+	if err := decodeJSON(r, &req); err != nil {
+		return 0, nil, err
+	}
+	teamID, keyID, topic, env, err := validateAPNsRequest(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	hasNewKey := req.P8Key != nil && strings.TrimSpace(*req.P8Key) != ""
+	changes := map[string]any{
+		"team_id":        teamID,
+		"key_id":         keyID,
+		"topic":          topic,
+		"environment":    env,
+		"p8_key_updated": hasNewKey,
+	}
+	return s.mutate(r, identity, "push.apns_updated", "apns", identity.CompanyID, changes, func() (any, error) {
+		if err := s.verifyTOTP(r.Context(), identity, req.TOTPCode); err != nil {
+			return nil, err
+		}
+		var encrypted []byte
+		if hasNewKey {
+			pemBytes := []byte(strings.TrimSpace(*req.P8Key))
+			if _, parseErr := ParseAPNsPrivateKey(pemBytes); parseErr != nil {
+				return nil, fail(400, "VALIDATION_ERROR", parseErr.Error())
+			}
+			enc, encErr := encryptAPNsKey(s.deps.EncryptionKey, identity.CompanyID, pemBytes)
+			if encErr != nil {
+				return nil, encErr
+			}
+			encrypted = enc
+		} else {
+			existing, _, getErr := s.deps.Backend.GetAPNsConfig(r.Context(), identity.CompanyID)
+			if getErr != nil {
+				return nil, getErr
+			}
+			if len(existing.P8KeyEnc) == 0 {
+				return nil, fail(400, "VALIDATION_ERROR", "p8_key is required when configuring APNs for the first time.")
+			}
+		}
+		stored, stats, err := s.deps.Backend.UpsertAPNsConfig(r.Context(), identity.CompanyID, APNsStoredConfig{
+			Configured:  true,
+			TeamID:      teamID,
+			KeyID:       keyID,
+			Topic:       topic,
+			Environment: env,
+			P8KeyEnc:    encrypted,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return formatAPNsResponse(stored, stats), nil
+	})
+}
+
+func (s *Server) handleTestAPNs(r *http.Request, identity Identity) (int, any, error) {
+	var req TestAPNsRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		return 0, nil, err
+	}
+	var deviceID string
+	if req.DeviceID != nil {
+		deviceID = strings.TrimSpace(*req.DeviceID)
+	}
+	changes := map[string]any{}
+	if deviceID != "" {
+		changes["device_id"] = deviceID
+	}
+	return s.mutate(r, identity, "push.apns_tested", "apns", identity.CompanyID, changes, func() (any, error) {
+		cfg, _, err := s.deps.Backend.GetAPNsConfig(r.Context(), identity.CompanyID)
+		if err != nil {
+			return nil, err
+		}
+		if !cfg.Configured || len(cfg.P8KeyEnc) == 0 {
+			return TestAPNsResponse{
+				OK:     false,
+				Detail: "APNs is not configured or missing .p8 signing key.",
+			}, nil
+		}
+		plaintext, err := decryptAPNsKey(s.deps.EncryptionKey, identity.CompanyID, cfg.P8KeyEnc)
+		if err != nil {
+			return TestAPNsResponse{
+				OK:     false,
+				Detail: "Stored APNs .p8 signing key could not be decrypted.",
+			}, nil
+		}
+		privKey, err := ParseAPNsPrivateKey(plaintext)
+		if err != nil {
+			return TestAPNsResponse{
+				OK:     false,
+				Detail: "Stored APNs .p8 key is invalid: " + err.Error(),
+			}, nil
+		}
+		jwtToken, err := SignAPNsJWT(privKey, cfg.TeamID, cfg.KeyID, s.now())
+		if err != nil {
+			return TestAPNsResponse{
+				OK:     false,
+				Detail: "Failed to sign APNs JWT token: " + err.Error(),
+			}, nil
+		}
+		var pushToken string
+		if s.deps.LookupPushToken != nil {
+			token, lookupErr := s.deps.LookupPushToken(r.Context(), identity.CompanyID, deviceID)
+			if lookupErr == nil {
+				pushToken = strings.TrimSpace(token)
+			}
+		}
+		if pushToken == "" {
+			return TestAPNsResponse{
+				OK:     true,
+				Detail: "APNs credentials and P-256 signing verified; no iOS push tokens registered yet",
+			}, nil
+		}
+		ok, detail := sendAPNsTestNotification(r.Context(), s.deps.APNsHTTPClient, cfg, jwtToken, pushToken)
+		status := "failed"
+		if ok {
+			status = "sent"
+		}
+		var devPtr *string
+		if deviceID != "" {
+			devPtr = &deviceID
+		}
+		_ = s.deps.Backend.RecordAPNsDelivery(r.Context(), identity.CompanyID, devPtr, status, detail, s.now())
+		return TestAPNsResponse{OK: ok, Detail: detail}, nil
+	})
+}
+
+func (s *Server) handleGetStorage(r *http.Request, identity Identity) (int, any, error) {
+	refs, err := s.deps.Backend.AttachmentReferences(r.Context(), identity.CompanyID)
+	if err != nil {
+		return 0, nil, err
+	}
+	root, files, err := scanAttachmentRoot(r.Context(), s.deps.AttachmentRoot, refs)
+	if err != nil {
+		return 0, nil, err
+	}
+	if root == "" {
+		root = s.deps.AttachmentRoot
+	}
+	return 200, buildStorageResponse(root, files), nil
+}
+
+func (s *Server) handleStorageCleanup(r *http.Request, identity Identity) (int, any, error) {
+	var req StorageCleanupRequest
+	if err := decodeJSON(r, &req); err != nil {
+		return 0, nil, err
+	}
+	if len(req.Categories) == 0 {
+		return 0, nil, fail(400, "VALIDATION_ERROR", "At least one reclaimable category must be specified.")
+	}
+	requested := map[string]bool{}
+	normalized := make([]string, 0, len(req.Categories))
+	for _, raw := range req.Categories {
+		cat := strings.TrimSpace(raw)
+		switch cat {
+		case StorageCategoryOrphanFiles, StorageCategoryArchivedOrDeleted:
+			if !requested[cat] {
+				requested[cat] = true
+				normalized = append(normalized, cat)
+			}
+		case StorageCategoryActive:
+			return 0, nil, fail(400, "VALIDATION_ERROR", "active_attachments is not reclaimable.")
+		default:
+			return 0, nil, fail(400, "VALIDATION_ERROR", "Unknown storage category.")
+		}
+	}
+	return s.mutate(r, identity, "storage.cleanup", "storage", identity.CompanyID, map[string]any{"categories": normalized}, func() (any, error) {
+		refs, err := s.deps.Backend.AttachmentReferences(r.Context(), identity.CompanyID)
+		if err != nil {
+			return nil, err
+		}
+		reclaimed, deleted, cleanedRefIDs, err := cleanupAttachmentFiles(r.Context(), s.deps.AttachmentRoot, refs, requested)
+		if err != nil {
+			return nil, err
+		}
+		if len(cleanedRefIDs) > 0 {
+			if err := s.deps.Backend.DeleteAttachmentReferences(r.Context(), identity.CompanyID, cleanedRefIDs); err != nil {
+				return nil, err
+			}
+		}
+		return StorageCleanupResponse{ReclaimedBytes: reclaimed, DeletedFiles: deleted}, nil
+	})
+}
+
+func (s *Server) handleListBackups() (int, any, error) {
+	backups, err := listBackupsInDir(s.deps.BackupDir)
+	if err != nil {
+		return 0, nil, err
+	}
+	return 200, BackupsResponse{
+		Schedule:      DefaultBackupSchedule,
+		RetentionDays: s.deps.BackupRetention,
+		BackupDir:     s.deps.BackupDir,
+		Backups:       backups,
+	}, nil
+}
+
+func (s *Server) handleCreateBackup(r *http.Request, identity Identity) (int, any, error) {
+	var ignored map[string]any
+	if err := decodeOptionalJSON(r, &ignored); err != nil {
+		return 0, nil, err
+	}
+	return s.mutateStatus(r, identity, 201, "backup.created", "backup", "", map[string]any{"trigger": "manual"}, func() (any, error) {
+		s.backupMu.Lock()
+		defer s.backupMu.Unlock()
+		item, err := createBackupFile(r.Context(), s.deps.BackupDir, s.deps.BackupRetention, s.now(), s.deps.Backend.DumpDatabase)
+		if err != nil {
+			return nil, err
+		}
+		return BackupResponse{Backup: item}, nil
+	})
 }
 
 func decodeJSON(r *http.Request, dst any) error {
@@ -750,6 +1187,9 @@ func conversationChanges(req UpdateConversationRequest) map[string]any {
 	}
 	if req.Discoverable != nil {
 		changes["discoverable"] = *req.Discoverable
+	}
+	if req.IsTest != nil {
+		changes["is_test"] = *req.IsTest
 	}
 	return changes
 }

@@ -28,7 +28,7 @@ import (
 	"github.com/RichToyo/Gian-IM/server/internal/ws"
 )
 
-func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, conn *sql.DB, verifier *auth.Verifier, hub *ws.Hub, cfg *config.Config) error {
+func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, conn *sql.DB, verifier *auth.Verifier, hub *ws.Hub, cfg *config.Config, startedAt time.Time, logBuf *webadmin.LogBuffer) error {
 	if conn == nil {
 		return errors.New("remote web requires GIAN_IM_STORE=mysql")
 	}
@@ -52,7 +52,23 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 		isDeviceConnected = hub.IsDeviceConnected
 	}
 	adminBackend := webadmin.NewSQLBackend(conn)
+	adminBackend.MySQLDSN = cfg.MySQLDSN
 	adminBackend.IsDeviceConnected = isDeviceConnected
+	webHandler.SetAuditLogger(func(ctx context.Context, companyID, actorID, action, targetType, targetID, result, ip, userAgent string, changes map[string]any) {
+		_ = adminBackend.AppendAudit(ctx, webadmin.AuditEntry{
+			ID:         id.NewULID(),
+			CompanyID:  companyID,
+			ActorID:    actorID,
+			Action:     action,
+			TargetType: targetType,
+			TargetID:   targetID,
+			Result:     result,
+			IP:         ip,
+			UserAgent:  userAgent,
+			Changes:    webadmin.SanitizeChanges(changes),
+			CreatedAt:  time.Now().UTC(),
+		})
+	})
 	if os.Getenv("GIAN_IM_V2_ENABLED") == "true" {
 		if err := v2bridge.RegisterWithOptions(context.Background(), mux, conn, verifier, webHandler, v2bridge.Options{
 			Migrate:        cfg.AutoMigrate,
@@ -107,10 +123,44 @@ func registerRemoteWeb(mux *http.ServeMux, apiSrv *api.Server, st store.Store, c
 			})
 		}
 	}
+	keySeed := cfg.SecretKey
+	if keySeed == "" {
+		keySeed = cfg.AdminPasswordHash
+	}
+	if keySeed == "" {
+		keySeed = cfg.MySQLDSN
+	}
 	webapi.ConfigureAdmin(webadmin.Deps{
-		Backend:  adminBackend,
-		Sessions: &sqlSessionService{db: conn},
-		Logos:    newFileLogoStore(filepath.Join(cfg.AttachmentRoot, "logos")),
+		Backend:   adminBackend,
+		Sessions:  &sqlSessionService{db: conn},
+		Logos:     newFileLogoStore(filepath.Join(cfg.AttachmentRoot, "logos")),
+		Version:   buildVersion,
+		Commit:    buildCommit,
+		StartedAt: startedAt,
+		WSStats: func() webadmin.WSConnections {
+			if hub == nil {
+				return webadmin.WSConnections{}
+			}
+			stats := hub.ConnectionStats()
+			return webadmin.WSConnections{
+				Total: stats.Total,
+				Hosts: stats.Hosts,
+				IOS:   stats.IOS,
+				Web:   stats.Web,
+			}
+		},
+		Limits: webadmin.ServerLimits{
+			WSHeartbeatSeconds:           int(cfg.HeartbeatInterval.Seconds()),
+			EnrollRateLimitMax:           cfg.EnrollRateLimitMax,
+			EnrollRateLimitWindowSeconds: int(cfg.EnrollRateLimitWindow.Seconds()),
+			AdminLoginMaxAttempts:        cfg.AdminLoginMaxAttempts,
+			AdminLoginWindowSeconds:      int(cfg.AdminLoginWindow.Seconds()),
+		},
+		LogBuffer:       logBuf,
+		EncryptionKey:   webadmin.DeriveEncryptionKey(keySeed),
+		AttachmentRoot:  cfg.AttachmentRoot,
+		BackupDir:       cfg.BackupDir,
+		BackupRetention: cfg.BackupRetention,
 		Authenticate: func(r *http.Request) (webadmin.Identity, error) {
 			authContext, ok := webauth.FromContext(r.Context())
 			if !ok {

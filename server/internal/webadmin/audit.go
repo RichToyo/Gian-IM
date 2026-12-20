@@ -49,7 +49,7 @@ func sensitiveKey(key string) bool {
 	if normalized == "code" || normalized == "invite" {
 		return true
 	}
-	for _, fragment := range []string{"password", "passwd", "secret", "totp", "recovery", "token", "plaintext", "code_hash", "invite_code", "message_body", "prompt", "memory"} {
+	for _, fragment := range []string{"password", "passwd", "secret", "totp", "recovery", "token", "plaintext", "code_hash", "invite_code", "message_body", "prompt", "memory", "p8", "private_key", "dsn", "authorization", "cookie"} {
 		if strings.Contains(normalized, fragment) {
 			return true
 		}

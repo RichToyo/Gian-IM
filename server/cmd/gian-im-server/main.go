@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -19,10 +20,20 @@ import (
 	"github.com/RichToyo/Gian-IM/server/internal/config"
 	"github.com/RichToyo/Gian-IM/server/internal/db"
 	"github.com/RichToyo/Gian-IM/server/internal/store"
+	"github.com/RichToyo/Gian-IM/server/internal/webadmin"
 	"github.com/RichToyo/Gian-IM/server/internal/ws"
 )
 
+var (
+	buildVersion = "v0.1.0"
+	buildCommit  = "dev"
+)
+
 func main() {
+	startedAt := time.Now().UTC()
+	logBuf := webadmin.NewLogBuffer(webadmin.DefaultLogBufferCapacity)
+	slog.SetDefault(slog.New(logBuf.NewSlogHandler(slog.NewTextHandler(os.Stderr, nil))))
+
 	cfg, err := config.LoadFromEnv()
 	if err != nil {
 		log.Fatalf("config error: %v", err)
@@ -97,7 +108,7 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	if err := registerRemoteWeb(mux, apiSrv, st, sqlDB, verifier, hub, cfg); err != nil {
+	if err := registerRemoteWeb(mux, apiSrv, st, sqlDB, verifier, hub, cfg, startedAt, logBuf); err != nil {
 		log.Fatalf("remote web initialization failed: %v", err)
 	}
 	registerLogoRoutes(mux, cfg.AttachmentRoot)
@@ -116,7 +127,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("gian-im-server v0.1.0 listening on %s (store=%s admin_web=%v)", ln.Addr().String(), cfg.StoreBackend, cfg.AdminWebEnabled)
+		log.Printf("gian-im-server %s (%s) listening on %s (store=%s admin_web=%v)", buildVersion, buildCommit, ln.Addr().String(), cfg.StoreBackend, cfg.AdminWebEnabled)
 		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)
 		}

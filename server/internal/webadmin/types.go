@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 )
@@ -58,10 +59,19 @@ type Device struct {
 	LastActiveAt *string `json:"last_active_at"`
 	BotCount     int     `json:"bot_count"`
 	RevokedAt    *string `json:"revoked_at"`
+	Online       bool    `json:"online"`
 }
 
 type DevicesResponse struct {
 	Devices []Device `json:"devices"`
+}
+
+type RenameDeviceRequest struct {
+	Label string `json:"label"`
+}
+
+type DeviceResponse struct {
+	Device Device `json:"device"`
 }
 
 type WebSession struct {
@@ -129,7 +139,12 @@ type ConversationSummary struct {
 	Name              *string  `json:"name"`
 	Topic             *string  `json:"topic"`
 	Discoverable      bool     `json:"discoverable"`
+	IsTest            bool     `json:"is_test"`
 	ArchivedAt        *string  `json:"archived_at"`
+	MemberCount       int      `json:"member_count"`
+	MessageCount      int      `json:"message_count"`
+	LastActivityAt    *string  `json:"last_activity_at"`
+	AttachmentBytes   int64    `json:"attachment_bytes"`
 	Members           []Member `json:"members"`
 	UnreadCount       int      `json:"unread_count"`
 	MentionCount      int      `json:"mention_count"`
@@ -140,6 +155,11 @@ type ConversationSummary struct {
 type AdminChannelsResponse struct {
 	Channels   []ConversationSummary `json:"channels"`
 	NextCursor *string               `json:"next_cursor"`
+}
+
+type AdminConversationsResponse struct {
+	Conversations []ConversationSummary `json:"conversations"`
+	NextCursor    *string               `json:"next_cursor"`
 }
 
 type CreateConversationRequest struct {
@@ -153,6 +173,7 @@ type UpdateConversationRequest struct {
 	Name         *string `json:"name,omitempty"`
 	Topic        *string `json:"topic,omitempty"`
 	Discoverable *bool   `json:"discoverable,omitempty"`
+	IsTest       *bool   `json:"is_test,omitempty"`
 }
 
 type ConversationResponse struct {
@@ -192,6 +213,8 @@ type Bot struct {
 	LastActiveAt            *string `json:"last_active_at"`
 	ExternalChannelsAllowed bool    `json:"external_channels_allowed"`
 	ExternalChannelsPending bool    `json:"external_channels_pending"`
+	DMVisibility            string  `json:"dm_visibility"`
+	ConversationCount       int     `json:"conversation_count"`
 }
 
 type BotsResponse struct {
@@ -202,8 +225,143 @@ type ExternalChannelsRequest struct {
 	Allowed bool `json:"allowed"`
 }
 
+type DMVisibilityRequest struct {
+	DMVisibility string `json:"dm_visibility"`
+}
+
 type BotResponse struct {
 	Bot Bot `json:"bot"`
+}
+
+type WSConnections struct {
+	Total int `json:"total"`
+	Hosts int `json:"hosts"`
+	IOS   int `json:"ios"`
+	Web   int `json:"web"`
+}
+
+type DBStatus struct {
+	Status    string `json:"status"`
+	PingMs    int64  `json:"ping_ms"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+type ServerLimits struct {
+	WSHeartbeatSeconds           int `json:"ws_heartbeat_seconds"`
+	EnrollRateLimitMax           int `json:"enroll_rate_limit_max"`
+	EnrollRateLimitWindowSeconds int `json:"enroll_rate_limit_window_seconds"`
+	AdminLoginMaxAttempts        int `json:"admin_login_max_attempts"`
+	AdminLoginWindowSeconds      int `json:"admin_login_window_seconds"`
+}
+
+type ServerStatusResponse struct {
+	Status        string        `json:"status"`
+	Version       string        `json:"version"`
+	Commit        string        `json:"commit"`
+	UptimeSeconds int64         `json:"uptime_seconds"`
+	StartedAt     string        `json:"started_at"`
+	WSConnections WSConnections `json:"ws_connections"`
+	DB            DBStatus      `json:"db"`
+	Limits        ServerLimits  `json:"limits"`
+}
+
+type ServerLogEntry struct {
+	Timestamp string  `json:"timestamp"`
+	Level     string  `json:"level"`
+	Source    string  `json:"source"`
+	Message   string  `json:"message"`
+	Detail    *string `json:"detail,omitempty"`
+}
+
+type ServerLogsResponse struct {
+	Entries []ServerLogEntry `json:"entries"`
+}
+
+type APNsStats24h struct {
+	Sent   int `json:"sent"`
+	Failed int `json:"failed"`
+}
+
+type APNsConfigResponse struct {
+	Configured  bool         `json:"configured"`
+	TeamID      string       `json:"team_id"`
+	KeyID       string       `json:"key_id"`
+	Topic       string       `json:"topic"`
+	Environment string       `json:"environment"`
+	HasP8Key    bool         `json:"has_p8_key"`
+	UpdatedAt   *string      `json:"updated_at,omitempty"`
+	Stats24h    APNsStats24h `json:"stats_24h"`
+}
+
+type APNsStoredConfig struct {
+	Configured  bool
+	TeamID      string
+	KeyID       string
+	Topic       string
+	Environment string
+	P8KeyEnc    []byte
+	UpdatedAt   *time.Time
+}
+
+type UpdateAPNsRequest struct {
+	TeamID      string  `json:"team_id"`
+	KeyID       string  `json:"key_id"`
+	Topic       string  `json:"topic"`
+	Environment string  `json:"environment"`
+	P8Key       *string `json:"p8_key,omitempty"`
+	TOTPCode    string  `json:"totp_code"`
+}
+
+type TestAPNsRequest struct {
+	DeviceID *string `json:"device_id,omitempty"`
+}
+
+type TestAPNsResponse struct {
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail"`
+}
+
+type StorageCategory struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Bytes       int64  `json:"bytes"`
+	FileCount   int    `json:"file_count"`
+	Reclaimable bool   `json:"reclaimable"`
+}
+
+type StorageResponse struct {
+	TotalBytes     int64             `json:"total_bytes"`
+	AttachmentRoot string            `json:"attachment_root"`
+	Categories     []StorageCategory `json:"categories"`
+}
+
+type StorageCleanupRequest struct {
+	Categories []string `json:"categories"`
+}
+
+type StorageCleanupResponse struct {
+	ReclaimedBytes int64 `json:"reclaimed_bytes"`
+	DeletedFiles   int   `json:"deleted_files"`
+}
+
+type BackupItem struct {
+	ID        string `json:"id"`
+	Filename  string `json:"filename"`
+	SizeBytes int64  `json:"size_bytes"`
+	CreatedAt string `json:"created_at"`
+	Status    string `json:"status"`
+	Trigger   string `json:"trigger"`
+}
+
+type BackupsResponse struct {
+	Schedule      string       `json:"schedule"`
+	RetentionDays int          `json:"retention_days"`
+	BackupDir     string       `json:"backup_dir"`
+	Backups       []BackupItem `json:"backups"`
+}
+
+type BackupResponse struct {
+	Backup BackupItem `json:"backup"`
 }
 
 type AuditEvent struct {
@@ -300,6 +458,7 @@ var (
 type Backend interface {
 	ListMembers(context.Context, string, ListMembersFilter) ([]AdminMember, *string, error)
 	ListDevices(context.Context, string, string) ([]Device, error)
+	RenameDevice(context.Context, string, string, string) (Device, error)
 	RevokeDevice(context.Context, string, string) error
 	GetMember(context.Context, string, string) (Member, error)
 	OffboardMember(context.Context, string, string, string) error
@@ -310,6 +469,7 @@ type Backend interface {
 	ConsumeInvite(context.Context, string, string, string, time.Time) (Invite, error)
 
 	ListChannels(context.Context, string, string, int) ([]ConversationSummary, *string, error)
+	ListConversations(context.Context, string, string, string, int) ([]ConversationSummary, *string, error)
 	GetChannel(context.Context, string, string) (ConversationSummary, error)
 	CreateChannel(context.Context, string, string, CreateConversationRequest) (ConversationSummary, error)
 	UpdateChannel(context.Context, string, string, UpdateConversationRequest) (ConversationSummary, error)
@@ -321,6 +481,16 @@ type Backend interface {
 	ListBots(context.Context, string) ([]Bot, error)
 	SetBotExternalChannels(context.Context, string, string, string, bool) (Bot, error)
 	ConfirmBotExternalChannels(context.Context, string, string, bool) (Bot, error)
+	SetBotDMVisibility(context.Context, string, string, string) (Bot, error)
+
+	GetAPNsConfig(context.Context, string) (APNsStoredConfig, APNsStats24h, error)
+	UpsertAPNsConfig(context.Context, string, APNsStoredConfig) (APNsStoredConfig, APNsStats24h, error)
+	RecordAPNsDelivery(context.Context, string, *string, string, string, time.Time) error
+
+	DBStatus(context.Context) DBStatus
+	AttachmentReferences(context.Context, string) (map[string]string, error)
+	DeleteAttachmentReferences(context.Context, string, []string) error
+	DumpDatabase(context.Context, io.Writer) error
 
 	AppendAudit(context.Context, AuditEntry) error
 	ListAudit(context.Context, string, ListAuditFilter) ([]AuditEvent, *string, error)
@@ -347,13 +517,25 @@ type CheckWriteFunc func(*http.Request, Identity) error
 type VerifyTOTPFunc func(context.Context, Identity, string) error
 
 type Deps struct {
-	Backend      Backend
-	Sessions     SessionService
-	Logos        LogoStore
-	Authenticate AuthenticateFunc
-	CheckWrite   CheckWriteFunc
-	VerifyTOTP   VerifyTOTPFunc
-	Now          func() time.Time
-	NewID        func() string
-	NewCode      func() (string, error)
+	Backend         Backend
+	Sessions        SessionService
+	Logos           LogoStore
+	Authenticate    AuthenticateFunc
+	CheckWrite      CheckWriteFunc
+	VerifyTOTP      VerifyTOTPFunc
+	Now             func() time.Time
+	NewID           func() string
+	NewCode         func() (string, error)
+	Version         string
+	Commit          string
+	StartedAt       time.Time
+	WSStats         func() WSConnections
+	Limits          ServerLimits
+	LogBuffer       *LogBuffer
+	EncryptionKey   []byte
+	APNsHTTPClient  *http.Client
+	LookupPushToken func(ctx context.Context, companyID, deviceID string) (string, error)
+	AttachmentRoot  string
+	BackupDir       string
+	BackupRetention int
 }

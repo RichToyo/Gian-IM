@@ -51,3 +51,25 @@ func TestMigration010AlignsDesktopEnrollmentPurpose(t *testing.T) {
 		}
 	}
 }
+
+func TestMigration012AdminConsoleV1(t *testing.T) {
+	data, err := migrations.FS.ReadFile("012_admin_console_v1.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlText := string(data)
+	for _, required := range []string{
+		"CREATE TABLE IF NOT EXISTS admin_apns_config",
+		"p8_key_enc",
+		"CREATE TABLE IF NOT EXISTS admin_apns_deliveries",
+		"CREATE TABLE IF NOT EXISTS admin_conversation_flags",
+		"is_test",
+	} {
+		if !strings.Contains(sqlText, required) {
+			t.Errorf("migration 012 missing %q", required)
+		}
+	}
+	if strings.Contains(strings.ToLower(sqlText), "plaintext") {
+		t.Fatal("migration 012 includes a plaintext secret column")
+	}
+}

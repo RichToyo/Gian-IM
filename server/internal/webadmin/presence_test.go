@@ -28,10 +28,10 @@ func (c *presenceStubConn) Begin() (driver.Tx, error)           { return nil, dr
 func (c *presenceStubConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	if strings.Contains(query, "FROM company_member_roles r JOIN members m") {
 		return &presenceStubRows{
-			cols: []string{"id", "handle", "display_name", "avatar_url", "status", "owner_member_id", "host_device_id", "host_label", "last_seen_at", "allowed", "pending"},
+			cols: []string{"id", "handle", "display_name", "avatar_url", "status", "owner_member_id", "host_device_id", "host_label", "last_seen_at", "allowed", "pending", "metadata"},
 			data: [][]driver.Value{
-				{"bot-1", "pa-1", "PA One", nil, "active", "owner-1", "dev-online", "Mac mini", c.lastSeen, false, false},
-				{"bot-2", "pa-2", "PA Two", nil, "active", "owner-1", "dev-offline", "MacBook", nil, true, false},
+				{"bot-1", "pa-1", "PA One", nil, "active", "owner-1", "dev-online", "Mac mini", c.lastSeen, false, false, nil},
+				{"bot-2", "pa-2", "PA Two", nil, "active", "owner-1", "dev-offline", "MacBook", nil, true, false, `{"dm_visibility":"public","look":{"kind":"letter"}}`},
 			},
 		}, nil
 	}
@@ -78,6 +78,12 @@ func TestSQLBackendListBotsPresenceAndLastActive(t *testing.T) {
 	}
 	if bots[1].LastActiveAt != nil {
 		t.Fatalf("bot-2 last_active_at=%v, want nil", bots[1].LastActiveAt)
+	}
+	if bots[0].DMVisibility != "private" {
+		t.Fatalf("bot-1 dm_visibility=%q, want private", bots[0].DMVisibility)
+	}
+	if bots[1].DMVisibility != "public" {
+		t.Fatalf("bot-2 dm_visibility=%q, want public", bots[1].DMVisibility)
 	}
 
 	backend.IsDeviceConnected = func(deviceID string) bool { return deviceID == "dev-online" }

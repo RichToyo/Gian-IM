@@ -607,6 +607,31 @@ func (s *MySQLStore) RevokeAll(ctx context.Context, id string, now time.Time) er
 	_, err := s.db.ExecContext(ctx, "UPDATE web_sessions SET revoked_at=? WHERE identity_id=? AND revoked_at IS NULL", now, id)
 	return err
 }
+func (s *MySQLStore) UpdatePassword(ctx context.Context, id, passwordHash, keepSessionID string, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, "UPDATE web_identities SET password_hash=? WHERE id=?", passwordHash, id)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return ErrInvalidCredentials
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE web_sessions SET revoked_at=? WHERE identity_id=? AND id<>? AND revoked_at IS NULL", now, id, keepSessionID); err != nil {
+		return err
+	}
+	if err := insertSecurityNoticeTx(ctx, tx, id, "password_changed", "Web account password changed", now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 func (s *MySQLStore) RegenerateRecovery(ctx context.Context, id, _ string, step int64, codes []string, now time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

@@ -45,6 +45,7 @@ func TestRemoteWebAndLegacyRouterWiring(t *testing.T) {
 		{path: "/v1/web/session", status: http.StatusUnauthorized},
 		{path: "/v1/web/members", status: http.StatusUnauthorized},
 		{path: "/v1/web/admin/settings", status: http.StatusUnauthorized},
+		{path: "/v1/web/admin/server/status", status: http.StatusUnauthorized},
 	}
 	for _, test := range tests {
 		recorder := httptest.NewRecorder()
@@ -79,8 +80,8 @@ func TestMigrationsHaveNoDuplicateTablesOrColumns(t *testing.T) {
 		}
 	}
 	sort.Strings(names)
-	if len(names) != 11 {
-		t.Fatalf("found %d migrations, want 11", len(names))
+	if len(names) != 12 {
+		t.Fatalf("found %d migrations, want 12", len(names))
 	}
 
 	tables := map[string]string{}

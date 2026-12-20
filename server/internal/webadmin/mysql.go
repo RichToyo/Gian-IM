@@ -6,15 +6,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	c "github.com/RichToyo/Gian-IM/pkg/contract"
 	"github.com/RichToyo/Gian-IM/server/internal/id"
+	"github.com/go-sql-driver/mysql"
 )
 
 type SQLBackend struct {
 	DB                *sql.DB
+	MySQLDSN          string
 	Now               func() time.Time
 	IsDeviceConnected func(string) bool
 }
@@ -110,9 +116,56 @@ func (s *SQLBackend) ListDevices(ctx context.Context, companyID, memberID string
 		item.EnrolledAt = formatTime(enrolled.Time)
 		item.LastActiveAt = nullTimePointer(last)
 		item.RevokedAt = nullTimePointer(revoked)
+		item.Online = item.RevokedAt == nil && s.IsDeviceConnected != nil && s.IsDeviceConnected(item.ID)
 		items = append(items, item)
 	}
 	return items, rows.Err()
+}
+
+func (s *SQLBackend) RenameDevice(ctx context.Context, companyID, deviceID, label string) (Device, error) {
+	trimmed := strings.TrimSpace(label)
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > 80 {
+		return Device{}, ErrValidation
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Device{}, err
+	}
+	defer tx.Rollback()
+
+	var exists int
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM trusted_devices d
+		JOIN company_member_roles r ON r.member_id=d.member_id AND r.company_id=?
+		WHERE d.id=? FOR UPDATE`, companyID, deviceID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Device{}, ErrNotFound
+	}
+	if err != nil {
+		return Device{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE trusted_devices SET device_label=? WHERE id=?`, trimmed, deviceID); err != nil {
+		return Device{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE members SET host_label=? WHERE host_device_id=? AND kind='bot'`, trimmed, deviceID); err != nil {
+		return Device{}, err
+	}
+	var item Device
+	var enrolled, last, revoked sql.NullTime
+	err = tx.QueryRowContext(ctx, `SELECT d.id,d.member_id,d.device_label,d.platform,d.created_at,d.last_seen_at,d.revoked_at,
+		(SELECT COUNT(*) FROM members b WHERE b.host_device_id=d.id AND b.status='active')
+		FROM trusted_devices d WHERE d.id=?`, deviceID).
+		Scan(&item.ID, &item.MemberID, &item.Label, &item.Platform, &enrolled, &last, &revoked, &item.BotCount)
+	if err != nil {
+		return Device{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Device{}, err
+	}
+	item.EnrolledAt = formatTime(enrolled.Time)
+	item.LastActiveAt = nullTimePointer(last)
+	item.RevokedAt = nullTimePointer(revoked)
+	item.Online = item.RevokedAt == nil && s.IsDeviceConnected != nil && s.IsDeviceConnected(item.ID)
+	return item, nil
 }
 
 func (s *SQLBackend) RevokeDevice(ctx context.Context, companyID, deviceID string) error {
@@ -329,32 +382,390 @@ func (s *SQLBackend) ConsumeInvite(ctx context.Context, companyID, codeHash, pur
 	return invite, nil
 }
 
+func isTableMissingErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1146 {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "doesn't exist")
+}
+
+func (s *SQLBackend) loadConversationFlags(ctx context.Context, companyID string) (map[string]bool, error) {
+	flags := map[string]bool{}
+	rows, err := s.DB.QueryContext(ctx, `SELECT conversation_id, is_test FROM admin_conversation_flags WHERE company_id=?`, companyID)
+	if err != nil {
+		if isTableMissingErr(err) {
+			return flags, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var convID string
+		var isTest bool
+		if err := rows.Scan(&convID, &isTest); err != nil {
+			return nil, err
+		}
+		flags[convID] = isTest
+	}
+	return flags, rows.Err()
+}
+
 func (s *SQLBackend) ListChannels(ctx context.Context, companyID, cursor string, limit int) ([]ConversationSummary, *string, error) {
+	return s.ListConversations(ctx, companyID, "channel", cursor, limit)
+}
+
+func (s *SQLBackend) ListConversations(ctx context.Context, companyID, kind, cursor string, limit int) ([]ConversationSummary, *string, error) {
 	offset, limit, err := cursorPage(cursor, limit)
 	if err != nil {
 		return nil, nil, err
 	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT c.id,c.name,c.topic,c.discoverable,c.archived_at FROM admin_channel_companies a
-		JOIN conversations c ON c.id=a.conversation_id WHERE a.company_id=? AND a.deleted_at IS NULL AND c.kind='channel'
-		ORDER BY c.id LIMIT ? OFFSET ?`, companyID, limit+1, offset)
+	if kind == "" {
+		kind = "all"
+	}
+	flags, err := s.loadConversationFlags(ctx, companyID)
 	if err != nil {
 		return nil, nil, err
 	}
-	items, err := s.scanChannels(ctx, rows)
+
+	byID := map[string]ConversationSummary{}
+	v1Items, err := s.listV1Conversations(ctx, companyID, kind, flags)
 	if err != nil {
 		return nil, nil, err
 	}
-	items, next := trimPage(items, offset, limit)
-	return items, next, nil
+	for _, item := range v1Items {
+		byID[item.ID] = item
+	}
+	v2Items, err := s.listV2Conversations(ctx, companyID, kind, flags)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, item := range v2Items {
+		byID[item.ID] = item
+	}
+
+	items := make([]ConversationSummary, 0, len(byID))
+	for _, item := range byID {
+		items = append(items, item)
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
+	if offset >= len(items) {
+		return []ConversationSummary{}, nil, nil
+	}
+	end := offset + limit
+	var next *string
+	if end < len(items) {
+		token := strconv.Itoa(end)
+		next = &token
+	} else {
+		end = len(items)
+	}
+	return items[offset:end], next, nil
 }
 
-func (s *SQLBackend) GetChannel(ctx context.Context, companyID, channelID string) (ConversationSummary, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT c.id,c.name,c.topic,c.discoverable,c.archived_at FROM admin_channel_companies a
-		JOIN conversations c ON c.id=a.conversation_id WHERE a.company_id=? AND a.conversation_id=? AND a.deleted_at IS NULL AND c.kind='channel'`, companyID, channelID)
+func (s *SQLBackend) listV1Conversations(ctx context.Context, companyID, kind string, flags map[string]bool) ([]ConversationSummary, error) {
+	items := []ConversationSummary{}
+	if kind == "all" || kind == "channel" {
+		rows, err := s.DB.QueryContext(ctx, `SELECT c.id,c.kind,c.name,c.topic,c.discoverable,c.archived_at,
+			COALESCE(c.last_message_at, c.updated_at, c.created_at),
+			(SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id),
+			(SELECT COALESCE(SUM(ma.size_bytes), 0) FROM message_attachments ma WHERE ma.conversation_id=c.id)
+			FROM admin_channel_companies a
+			JOIN conversations c ON c.id=a.conversation_id
+			WHERE a.company_id=? AND a.deleted_at IS NULL AND c.kind='channel'
+			ORDER BY c.id`, companyID)
+		if err != nil {
+			return nil, err
+		}
+		channels, err := s.scanV1Conversations(ctx, rows, flags)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, channels...)
+	}
+	if kind == "all" || kind == "dm" {
+		rows, err := s.DB.QueryContext(ctx, `SELECT c.id,c.kind,c.name,c.topic,c.discoverable,c.archived_at,
+			COALESCE(c.last_message_at, c.updated_at, c.created_at),
+			(SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id),
+			(SELECT COALESCE(SUM(ma.size_bytes), 0) FROM message_attachments ma WHERE ma.conversation_id=c.id)
+			FROM conversations c
+			WHERE c.kind='dm'
+			  AND (c.dm_key IS NULL OR c.dm_key NOT LIKE 'security:%')
+			  AND EXISTS (
+			    SELECT 1 FROM conversation_members cm
+			    JOIN company_member_roles r ON r.member_id=cm.member_id
+			    WHERE cm.conversation_id=c.id AND r.company_id=?
+			  )
+			  AND NOT EXISTS (
+			    SELECT 1 FROM admin_channel_companies a
+			    WHERE a.conversation_id=c.id AND a.deleted_at IS NOT NULL
+			  )
+			ORDER BY c.id`, companyID)
+		if err != nil {
+			return nil, err
+		}
+		dms, err := s.scanV1Conversations(ctx, rows, flags)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, dms...)
+	}
+	return items, nil
+}
+
+func (s *SQLBackend) scanV1Conversations(ctx context.Context, rows *sql.Rows, flags map[string]bool) ([]ConversationSummary, error) {
+	defer rows.Close()
+	items := []ConversationSummary{}
+	for rows.Next() {
+		var item ConversationSummary
+		var name, topic sql.NullString
+		var archived, lastActivity sql.NullTime
+		if err := rows.Scan(&item.ID, &item.Kind, &name, &topic, &item.Discoverable, &archived, &lastActivity, &item.MessageCount, &item.AttachmentBytes); err != nil {
+			return nil, err
+		}
+		item.Name = nullStringPointer(name)
+		item.Topic = nullStringPointer(topic)
+		item.ArchivedAt = nullTimePointer(archived)
+		item.LastActivityAt = nullTimePointer(lastActivity)
+		members, err := s.channelMembers(ctx, item.ID)
+		if err != nil {
+			return nil, err
+		}
+		item.Members = members
+		item.MemberCount = len(members)
+		if override, ok := flags[item.ID]; ok {
+			item.IsTest = override
+		} else {
+			item.IsTest = isTestConversationName(item.Name)
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (s *SQLBackend) listV2Conversations(ctx context.Context, companyID, kind string, flags map[string]bool) ([]ConversationSummary, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT data FROM im_v2_conversations WHERE company=? ORDER BY id`, companyID)
+	if err != nil {
+		if isTableMissingErr(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	rawList := []c.Conversation{}
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var conv c.Conversation
+		if err := json.Unmarshal(raw, &conv); err != nil {
+			continue
+		}
+		if kind != "" && kind != "all" && string(conv.Kind) != kind {
+			continue
+		}
+		rawList = append(rawList, conv)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	items := make([]ConversationSummary, 0, len(rawList))
+	for _, conv := range rawList {
+		summary, err := s.buildV2ConversationSummary(ctx, conv, flags)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, summary)
+	}
+	return items, nil
+}
+
+func (s *SQLBackend) buildV2ConversationSummary(ctx context.Context, conv c.Conversation, flags map[string]bool) (ConversationSummary, error) {
+	item := ConversationSummary{
+		ID:           conv.ID,
+		Kind:         string(conv.Kind),
+		Name:         stringPointer(conv.Name),
+		Topic:        stringPointer(conv.Topic),
+		Discoverable: conv.Discoverable,
+	}
+	if conv.Archived {
+		ts := conv.UpdatedAt
+		if ts.IsZero() {
+			ts = conv.CreatedAt
+		}
+		if ts.IsZero() {
+			ts = s.now()
+		}
+		formatted := formatTime(ts)
+		item.ArchivedAt = &formatted
+	}
+	members, err := s.v2ConversationMembers(ctx, conv.ID)
 	if err != nil {
 		return ConversationSummary{}, err
 	}
-	items, err := s.scanChannels(ctx, rows)
+	item.Members = members
+	item.MemberCount = len(members)
+
+	var msgCount int
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM im_v2_messages WHERE conv=?`, conv.ID).Scan(&msgCount); err != nil && !isTableMissingErr(err) {
+		return ConversationSummary{}, err
+	}
+	item.MessageCount = msgCount
+
+	var lastMsgData []byte
+	var lastActivity time.Time
+	if err := s.DB.QueryRowContext(ctx, `SELECT data FROM im_v2_messages WHERE conv=? ORDER BY seq DESC LIMIT 1`, conv.ID).Scan(&lastMsgData); err == nil {
+		var msg c.Message
+		if json.Unmarshal(lastMsgData, &msg) == nil && !msg.CreatedAt.IsZero() {
+			lastActivity = msg.CreatedAt
+		}
+	}
+	if lastActivity.IsZero() {
+		if !conv.UpdatedAt.IsZero() {
+			lastActivity = conv.UpdatedAt
+		} else if !conv.CreatedAt.IsZero() {
+			lastActivity = conv.CreatedAt
+		}
+	}
+	if !lastActivity.IsZero() {
+		formatted := formatTime(lastActivity)
+		item.LastActivityAt = &formatted
+	}
+
+	var attBytes int64
+	if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(SUM(size_bytes), 0) FROM im_v2_attachments WHERE conv=?`, conv.ID).Scan(&attBytes); err != nil && !isTableMissingErr(err) {
+		return ConversationSummary{}, err
+	}
+	item.AttachmentBytes = attBytes
+
+	if override, ok := flags[item.ID]; ok {
+		item.IsTest = override
+	} else {
+		item.IsTest = isTestConversationName(item.Name)
+	}
+	return item, nil
+}
+
+func (s *SQLBackend) v2ConversationMembers(ctx context.Context, convID string) ([]Member, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT vm.id, vm.data, m.kind, m.handle, m.display_name, m.avatar_url, m.status
+		FROM im_v2_members vm
+		LEFT JOIN members m ON m.id = CAST(vm.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_ai_ci
+		WHERE vm.conv=? ORDER BY vm.id`, convID)
+	if err != nil {
+		if isTableMissingErr(err) {
+			return []Member{}, nil
+		}
+		// Fallback without collation cast in case of non-MySQL driver stubs.
+		rows, err = s.DB.QueryContext(ctx, `SELECT id, data FROM im_v2_members WHERE conv=? ORDER BY id`, convID)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := []Member{}
+		for rows.Next() {
+			var memberID string
+			var raw []byte
+			if err := rows.Scan(&memberID, &raw); err != nil {
+				return nil, err
+			}
+			var vm c.Member
+			_ = json.Unmarshal(raw, &vm)
+			kind := string(vm.Actor.Kind)
+			if kind == "" {
+				kind = "human"
+			}
+			out = append(out, Member{ID: memberID, Kind: kind, Handle: memberID, DisplayName: memberID, Status: "active"})
+		}
+		return out, rows.Err()
+	}
+	defer rows.Close()
+	members := []Member{}
+	for rows.Next() {
+		var memberID string
+		var raw []byte
+		var kind, handle, displayName, avatar, status sql.NullString
+		if err := rows.Scan(&memberID, &raw, &kind, &handle, &displayName, &avatar, &status); err != nil {
+			return nil, err
+		}
+		var vm c.Member
+		_ = json.Unmarshal(raw, &vm)
+		m := Member{
+			ID:          memberID,
+			Kind:        kind.String,
+			Handle:      handle.String,
+			DisplayName: displayName.String,
+			AvatarURL:   nullStringPointer(avatar),
+			Status:      status.String,
+		}
+		if m.Kind == "" {
+			m.Kind = string(vm.Actor.Kind)
+			if m.Kind == "" {
+				m.Kind = "human"
+			}
+		}
+		if m.Handle == "" {
+			m.Handle = memberID
+		}
+		if m.DisplayName == "" {
+			m.DisplayName = m.Handle
+		}
+		if m.Status == "" {
+			m.Status = "active"
+		}
+		members = append(members, m)
+	}
+	return members, rows.Err()
+}
+
+func (s *SQLBackend) getV2ConversationRaw(ctx context.Context, companyID, convID string) (c.Conversation, bool, error) {
+	var raw []byte
+	err := s.DB.QueryRowContext(ctx, `SELECT data FROM im_v2_conversations WHERE company=? AND id=?`, companyID, convID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) || isTableMissingErr(err) {
+		return c.Conversation{}, false, nil
+	}
+	if err != nil {
+		return c.Conversation{}, false, err
+	}
+	var conv c.Conversation
+	if err := json.Unmarshal(raw, &conv); err != nil {
+		return c.Conversation{}, false, err
+	}
+	return conv, true, nil
+}
+
+func (s *SQLBackend) GetChannel(ctx context.Context, companyID, channelID string) (ConversationSummary, error) {
+	flags, err := s.loadConversationFlags(ctx, companyID)
+	if err != nil {
+		return ConversationSummary{}, err
+	}
+	if conv, ok, err := s.getV2ConversationRaw(ctx, companyID, channelID); err != nil {
+		return ConversationSummary{}, err
+	} else if ok {
+		return s.buildV2ConversationSummary(ctx, conv, flags)
+	}
+
+	rows, err := s.DB.QueryContext(ctx, `SELECT c.id,c.kind,c.name,c.topic,c.discoverable,c.archived_at,
+		COALESCE(c.last_message_at, c.updated_at, c.created_at),
+		(SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id),
+		(SELECT COALESCE(SUM(ma.size_bytes), 0) FROM message_attachments ma WHERE ma.conversation_id=c.id)
+		FROM conversations c
+		WHERE c.id=? AND (
+			EXISTS (SELECT 1 FROM admin_channel_companies a WHERE a.company_id=? AND a.conversation_id=c.id AND a.deleted_at IS NULL)
+			OR (
+				c.kind='dm'
+				AND (c.dm_key IS NULL OR c.dm_key NOT LIKE 'security:%')
+				AND EXISTS (SELECT 1 FROM conversation_members cm JOIN company_member_roles r ON r.member_id=cm.member_id WHERE cm.conversation_id=c.id AND r.company_id=?)
+				AND NOT EXISTS (SELECT 1 FROM admin_channel_companies a WHERE a.conversation_id=c.id AND a.deleted_at IS NOT NULL)
+			)
+		)`, channelID, companyID, companyID)
+	if err != nil {
+		return ConversationSummary{}, err
+	}
+	items, err := s.scanV1Conversations(ctx, rows, flags)
 	if err != nil {
 		return ConversationSummary{}, err
 	}
@@ -362,30 +773,6 @@ func (s *SQLBackend) GetChannel(ctx context.Context, companyID, channelID string
 		return ConversationSummary{}, ErrNotFound
 	}
 	return items[0], nil
-}
-
-func (s *SQLBackend) scanChannels(ctx context.Context, rows *sql.Rows) ([]ConversationSummary, error) {
-	defer rows.Close()
-	items := []ConversationSummary{}
-	for rows.Next() {
-		var item ConversationSummary
-		var name, topic sql.NullString
-		var archived sql.NullTime
-		if err := rows.Scan(&item.ID, &name, &topic, &item.Discoverable, &archived); err != nil {
-			return nil, err
-		}
-		item.Kind = "channel"
-		item.Name = nullStringPointer(name)
-		item.Topic = nullStringPointer(topic)
-		item.ArchivedAt = nullTimePointer(archived)
-		members, err := s.channelMembers(ctx, item.ID)
-		if err != nil {
-			return nil, err
-		}
-		item.Members = members
-		items = append(items, item)
-	}
-	return items, rows.Err()
 }
 
 func (s *SQLBackend) channelMembers(ctx context.Context, channelID string) ([]Member, error) {
@@ -454,20 +841,59 @@ func (s *SQLBackend) UpdateChannel(ctx context.Context, companyID, channelID str
 		if name == "" || len(name) > 128 {
 			return ConversationSummary{}, ErrValidation
 		}
+	}
+	if req.Topic != nil && len(*req.Topic) > 512 {
+		return ConversationSummary{}, ErrValidation
+	}
+
+	if conv, ok, err := s.getV2ConversationRaw(ctx, companyID, channelID); err != nil {
+		return ConversationSummary{}, err
+	} else if ok {
+		changed := false
+		if req.Name != nil {
+			conv.Name = strings.TrimSpace(*req.Name)
+			changed = true
+		}
+		if req.Topic != nil {
+			conv.Topic = *req.Topic
+			changed = true
+		}
+		if req.Discoverable != nil {
+			conv.Discoverable = *req.Discoverable
+			changed = true
+		}
+		if changed {
+			conv.UpdatedAt = s.now()
+			encoded, err := json.Marshal(conv)
+			if err != nil {
+				return ConversationSummary{}, err
+			}
+			if _, err := s.DB.ExecContext(ctx, `UPDATE im_v2_conversations SET discoverable=?, data=? WHERE company=? AND id=?`, conv.Discoverable, encoded, companyID, channelID); err != nil {
+				return ConversationSummary{}, err
+			}
+		}
+	}
+
+	if req.Name != nil {
+		name := strings.TrimSpace(*req.Name)
 		if _, err := s.DB.ExecContext(ctx, `UPDATE conversations SET name=? WHERE id=? AND kind='channel'`, name, channelID); err != nil {
 			return ConversationSummary{}, err
 		}
 	}
 	if req.Topic != nil {
-		if len(*req.Topic) > 512 {
-			return ConversationSummary{}, ErrValidation
-		}
 		if _, err := s.DB.ExecContext(ctx, `UPDATE conversations SET topic=? WHERE id=? AND kind='channel'`, *req.Topic, channelID); err != nil {
 			return ConversationSummary{}, err
 		}
 	}
 	if req.Discoverable != nil {
 		if _, err := s.DB.ExecContext(ctx, `UPDATE conversations SET discoverable=? WHERE id=? AND kind='channel'`, *req.Discoverable, channelID); err != nil {
+			return ConversationSummary{}, err
+		}
+	}
+	if req.IsTest != nil {
+		if _, err := s.DB.ExecContext(ctx, `INSERT INTO admin_conversation_flags (company_id, conversation_id, is_test, updated_at)
+			VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE is_test=VALUES(is_test), updated_at=VALUES(updated_at)`,
+			companyID, channelID, *req.IsTest, s.now()); err != nil {
 			return ConversationSummary{}, err
 		}
 	}
@@ -478,28 +904,70 @@ func (s *SQLBackend) SetChannelArchived(ctx context.Context, companyID, channelI
 	if _, err := s.GetChannel(ctx, companyID, channelID); err != nil {
 		return ConversationSummary{}, err
 	}
+	if conv, ok, err := s.getV2ConversationRaw(ctx, companyID, channelID); err != nil {
+		return ConversationSummary{}, err
+	} else if ok {
+		conv.Archived = archived
+		conv.UpdatedAt = s.now()
+		encoded, err := json.Marshal(conv)
+		if err != nil {
+			return ConversationSummary{}, err
+		}
+		if _, err := s.DB.ExecContext(ctx, `UPDATE im_v2_conversations SET data=? WHERE company=? AND id=?`, encoded, companyID, channelID); err != nil {
+			return ConversationSummary{}, err
+		}
+	}
 	var value any
 	if archived {
 		value = s.now()
 	}
-	if _, err := s.DB.ExecContext(ctx, `UPDATE conversations SET archived_at=? WHERE id=? AND kind='channel'`, value, channelID); err != nil {
+	if _, err := s.DB.ExecContext(ctx, `UPDATE conversations SET archived_at=? WHERE id=?`, value, channelID); err != nil {
 		return ConversationSummary{}, err
 	}
 	return s.GetChannel(ctx, companyID, channelID)
 }
 
 func (s *SQLBackend) DeleteChannel(ctx context.Context, companyID, channelID string) error {
+	deletedAny := false
+	if _, ok, err := s.getV2ConversationRaw(ctx, companyID, channelID); err != nil {
+		return err
+	} else if ok {
+		res, err := s.DB.ExecContext(ctx, `DELETE FROM im_v2_conversations WHERE company=? AND id=?`, companyID, channelID)
+		if err != nil {
+			return err
+		}
+		if count, _ := res.RowsAffected(); count > 0 {
+			deletedAny = true
+		}
+	}
+
 	result, err := s.DB.ExecContext(ctx, `UPDATE admin_channel_companies SET deleted_at=? WHERE company_id=? AND conversation_id=? AND deleted_at IS NULL`, s.now(), companyID, channelID)
 	if err != nil {
 		return err
 	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return err
+	if count, err := result.RowsAffected(); err == nil && count > 0 {
+		deletedAny = true
+	} else if !deletedAny {
+		// Support deleting V1 DMs belonging to this company as well.
+		dmRes, dmErr := s.DB.ExecContext(ctx, `DELETE c FROM conversations c
+			WHERE c.id=? AND c.kind='dm'
+			  AND (c.dm_key IS NULL OR c.dm_key NOT LIKE 'security:%')
+			  AND EXISTS (
+			    SELECT 1 FROM conversation_members cm
+			    JOIN company_member_roles r ON r.member_id=cm.member_id
+			    WHERE cm.conversation_id=c.id AND r.company_id=?
+			  )`, channelID, companyID)
+		if dmErr != nil {
+			return dmErr
+		}
+		if dmCount, _ := dmRes.RowsAffected(); dmCount > 0 {
+			deletedAny = true
+		}
 	}
-	if count == 0 {
+	if !deletedAny {
 		return ErrNotFound
 	}
+	_, _ = s.DB.ExecContext(ctx, `DELETE FROM admin_conversation_flags WHERE company_id=? AND conversation_id=?`, companyID, channelID)
 	return nil
 }
 
@@ -556,9 +1024,68 @@ func (s *SQLBackend) RemoveChannelMember(ctx context.Context, companyID, channel
 	return channel, err
 }
 
+func extractDMVisibility(metadata sql.NullString) string {
+	if !metadata.Valid || strings.TrimSpace(metadata.String) == "" {
+		return "private"
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(metadata.String), &obj); err != nil {
+		return "private"
+	}
+	raw, _ := obj["dm_visibility"].(string)
+	return normalizeDMVisibility(raw)
+}
+
+func (s *SQLBackend) botConversationCounts(ctx context.Context, companyID string) map[string]int {
+	perBot := map[string]map[string]struct{}{}
+	add := func(botID, convID string) {
+		if botID == "" || convID == "" {
+			return
+		}
+		if perBot[botID] == nil {
+			perBot[botID] = map[string]struct{}{}
+		}
+		perBot[botID][convID] = struct{}{}
+	}
+
+	if rows, err := s.DB.QueryContext(ctx, `SELECT cm.member_id, cm.conversation_id
+		FROM conversation_members cm
+		JOIN members m ON m.id=cm.member_id AND m.kind='bot'
+		JOIN company_member_roles r ON r.member_id=m.owner_member_id AND r.company_id=?
+		LEFT JOIN admin_channel_companies a ON a.conversation_id=cm.conversation_id
+		WHERE a.deleted_at IS NULL`, companyID); err == nil {
+		for rows.Next() {
+			var botID, convID string
+			if rows.Scan(&botID, &convID) == nil {
+				add(botID, convID)
+			}
+		}
+		rows.Close()
+	}
+
+	if rows, err := s.DB.QueryContext(ctx, `SELECT vm.id, vm.conv
+		FROM im_v2_members vm
+		JOIN im_v2_conversations vc ON vc.id=vm.conv
+		WHERE vc.company=?`, companyID); err == nil {
+		for rows.Next() {
+			var memberID, convID string
+			if rows.Scan(&memberID, &convID) == nil {
+				add(memberID, convID)
+			}
+		}
+		rows.Close()
+	}
+
+	counts := make(map[string]int, len(perBot))
+	for botID, set := range perBot {
+		counts[botID] = len(set)
+	}
+	return counts
+}
+
 func (s *SQLBackend) ListBots(ctx context.Context, companyID string) ([]Bot, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT m.id,m.handle,m.display_name,m.avatar_url,m.status,m.owner_member_id,m.host_device_id,m.host_label,
-		d.last_seen_at,COALESCE(p.allowed,FALSE),COALESCE(p.pending,FALSE)
+		d.last_seen_at,COALESCE(p.allowed,FALSE),COALESCE(p.pending,FALSE),m.metadata
 		FROM company_member_roles r JOIN members m ON m.owner_member_id=r.member_id AND m.kind='bot'
 		LEFT JOIN trusted_devices d ON d.id=m.host_device_id
 		LEFT JOIN admin_bot_external_channels p ON p.company_id=r.company_id AND p.bot_id=m.id
@@ -567,12 +1094,13 @@ func (s *SQLBackend) ListBots(ctx context.Context, companyID string) ([]Bot, err
 		return nil, err
 	}
 	defer rows.Close()
+	convCounts := s.botConversationCounts(ctx, companyID)
 	items := []Bot{}
 	for rows.Next() {
 		var bot Bot
-		var avatar, owner, host, label sql.NullString
+		var avatar, owner, host, label, metadata sql.NullString
 		var lastSeen sql.NullTime
-		if err := rows.Scan(&bot.Member.ID, &bot.Member.Handle, &bot.Member.DisplayName, &avatar, &bot.Member.Status, &owner, &host, &label, &lastSeen, &bot.ExternalChannelsAllowed, &bot.ExternalChannelsPending); err != nil {
+		if err := rows.Scan(&bot.Member.ID, &bot.Member.Handle, &bot.Member.DisplayName, &avatar, &bot.Member.Status, &owner, &host, &label, &lastSeen, &bot.ExternalChannelsAllowed, &bot.ExternalChannelsPending, &metadata); err != nil {
 			return nil, err
 		}
 		bot.Member.Kind = "bot"
@@ -584,6 +1112,8 @@ func (s *SQLBackend) ListBots(ctx context.Context, companyID string) ([]Bot, err
 		bot.Member.HostLabel = nullStringPointer(label)
 		bot.LastActiveAt = nullTimePointer(lastSeen)
 		bot.Member.LastActiveAt = bot.LastActiveAt
+		bot.DMVisibility = extractDMVisibility(metadata)
+		bot.ConversationCount = convCounts[bot.Member.ID]
 		presence := "offline"
 		if bot.HostDeviceID != "" && s.IsDeviceConnected != nil && s.IsDeviceConnected(bot.HostDeviceID) {
 			presence = "online"
@@ -643,6 +1173,230 @@ func (s *SQLBackend) ConfirmBotExternalChannels(ctx context.Context, companyID, 
 		}
 	}
 	return Bot{}, ErrNotFound
+}
+
+func (s *SQLBackend) SetBotDMVisibility(ctx context.Context, companyID, botID, visibility string) (Bot, error) {
+	if visibility != "private" && visibility != "public" {
+		return Bot{}, ErrValidation
+	}
+	var exists int
+	err := s.DB.QueryRowContext(ctx, `SELECT 1 FROM members m JOIN company_member_roles r ON r.member_id=m.owner_member_id WHERE r.company_id=? AND m.id=? AND m.kind='bot'`, companyID, botID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Bot{}, ErrNotFound
+	}
+	if err != nil {
+		return Bot{}, err
+	}
+	_, err = s.DB.ExecContext(ctx, `UPDATE members
+		SET metadata = CASE
+			WHEN metadata IS NULL OR JSON_TYPE(metadata) <> 'OBJECT' THEN JSON_OBJECT('dm_visibility', ?)
+			ELSE JSON_SET(metadata, '$.dm_visibility', ?)
+		END
+		WHERE id=? AND kind='bot'`, visibility, visibility, botID)
+	if err != nil {
+		return Bot{}, err
+	}
+	bots, err := s.ListBots(ctx, companyID)
+	if err != nil {
+		return Bot{}, err
+	}
+	for _, bot := range bots {
+		if bot.Member.ID == botID {
+			return bot, nil
+		}
+	}
+	return Bot{}, ErrNotFound
+}
+
+func (s *SQLBackend) GetAPNsConfig(ctx context.Context, companyID string) (APNsStoredConfig, APNsStats24h, error) {
+	var cfg APNsStoredConfig
+	var updatedAt sql.NullTime
+	err := s.DB.QueryRowContext(ctx, `SELECT team_id, key_id, topic, environment, p8_key_enc, updated_at
+		FROM admin_apns_config WHERE company_id=?`, companyID).
+		Scan(&cfg.TeamID, &cfg.KeyID, &cfg.Topic, &cfg.Environment, &cfg.P8KeyEnc, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		stats, statsErr := s.apnsStats24h(ctx, companyID)
+		return APNsStoredConfig{Environment: APNsEnvSandbox}, stats, statsErr
+	}
+	if err != nil {
+		return APNsStoredConfig{}, APNsStats24h{}, err
+	}
+	cfg.Configured = true
+	if updatedAt.Valid {
+		t := updatedAt.Time.UTC()
+		cfg.UpdatedAt = &t
+	}
+	stats, statsErr := s.apnsStats24h(ctx, companyID)
+	return cfg, stats, statsErr
+}
+
+func (s *SQLBackend) UpsertAPNsConfig(ctx context.Context, companyID string, cfg APNsStoredConfig) (APNsStoredConfig, APNsStats24h, error) {
+	now := s.now()
+	if len(cfg.P8KeyEnc) > 0 {
+		_, err := s.DB.ExecContext(ctx, `INSERT INTO admin_apns_config
+			(company_id, team_id, key_id, topic, environment, p8_key_enc, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+			ON DUPLICATE KEY UPDATE
+			team_id=VALUES(team_id), key_id=VALUES(key_id), topic=VALUES(topic),
+			environment=VALUES(environment), p8_key_enc=VALUES(p8_key_enc), updated_at=VALUES(updated_at)`,
+			companyID, cfg.TeamID, cfg.KeyID, cfg.Topic, cfg.Environment, cfg.P8KeyEnc, now)
+		if err != nil {
+			return APNsStoredConfig{}, APNsStats24h{}, err
+		}
+	} else {
+		_, err := s.DB.ExecContext(ctx, `UPDATE admin_apns_config
+			SET team_id=?, key_id=?, topic=?, environment=?, updated_at=?
+			WHERE company_id=?`,
+			cfg.TeamID, cfg.KeyID, cfg.Topic, cfg.Environment, now, companyID)
+		if err != nil {
+			return APNsStoredConfig{}, APNsStats24h{}, err
+		}
+	}
+	return s.GetAPNsConfig(ctx, companyID)
+}
+
+func (s *SQLBackend) RecordAPNsDelivery(ctx context.Context, companyID string, deviceID *string, status, detail string, at time.Time) error {
+	if len(detail) > 512 {
+		detail = detail[:512]
+	}
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO admin_apns_deliveries (id, company_id, device_id, status, detail, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)`, id.NewULID(), companyID, deviceID, status, nullableString(detail), at.UTC())
+	if isTableMissingErr(err) {
+		return nil
+	}
+	return err
+}
+
+func (s *SQLBackend) apnsStats24h(ctx context.Context, companyID string) (APNsStats24h, error) {
+	var stats APNsStats24h
+	since := s.now().Add(-24 * time.Hour)
+	err := s.DB.QueryRowContext(ctx, `SELECT
+		COALESCE(SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END), 0)
+		FROM admin_apns_deliveries WHERE company_id=? AND created_at>=?`, companyID, since).
+		Scan(&stats.Sent, &stats.Failed)
+	if isTableMissingErr(err) {
+		return APNsStats24h{}, nil
+	}
+	return stats, err
+}
+
+func (s *SQLBackend) DBStatus(ctx context.Context) DBStatus {
+	if s.DB == nil {
+		return DBStatus{Status: "error"}
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	err := s.DB.PingContext(pingCtx)
+	elapsed := time.Since(start).Milliseconds()
+	if err != nil {
+		return DBStatus{Status: "error", PingMs: elapsed, SizeBytes: 0}
+	}
+	var sizeBytes int64
+	_ = s.DB.QueryRowContext(pingCtx, `SELECT COALESCE(SUM(data_length + index_length), 0)
+		FROM information_schema.tables WHERE table_schema = DATABASE()`).Scan(&sizeBytes)
+	return DBStatus{Status: "ok", PingMs: elapsed, SizeBytes: sizeBytes}
+}
+
+func (s *SQLBackend) AttachmentReferences(ctx context.Context, companyID string) (map[string]string, error) {
+	refs := map[string]string{}
+	// V1 attachments
+	v1Rows, err := s.DB.QueryContext(ctx, `SELECT ma.id, ma.message_id, c.archived_at, a.deleted_at
+		FROM message_attachments ma
+		JOIN conversations c ON c.id=ma.conversation_id
+		LEFT JOIN admin_channel_companies a ON a.conversation_id=c.id`)
+	if err == nil {
+		for v1Rows.Next() {
+			var attID string
+			var msgID sql.NullString
+			var archivedAt, deletedAt sql.NullTime
+			if v1Rows.Scan(&attID, &msgID, &archivedAt, &deletedAt) == nil {
+				if archivedAt.Valid || deletedAt.Valid {
+					refs[attID] = StorageCategoryArchivedOrDeleted
+				} else if msgID.Valid && msgID.String != "" {
+					refs[attID] = StorageCategoryActive
+				}
+			}
+		}
+		v1Rows.Close()
+	} else if !isTableMissingErr(err) {
+		return nil, err
+	}
+
+	// V2 attachments
+	v2Convs := map[string]bool{} // convID -> archived
+	if convRows, err := s.DB.QueryContext(ctx, `SELECT id, data FROM im_v2_conversations WHERE company=?`, companyID); err == nil {
+		for convRows.Next() {
+			var convID string
+			var raw []byte
+			if convRows.Scan(&convID, &raw) == nil {
+				var conv c.Conversation
+				if json.Unmarshal(raw, &conv) == nil {
+					v2Convs[convID] = conv.Archived
+				}
+			}
+		}
+		convRows.Close()
+	}
+
+	activeMsgAtts := map[string]bool{}
+	deletedMsgAtts := map[string]bool{}
+	if msgRows, err := s.DB.QueryContext(ctx, `SELECT m.data FROM im_v2_messages m JOIN im_v2_conversations c ON c.id=m.conv WHERE c.company=?`, companyID); err == nil {
+		for msgRows.Next() {
+			var raw []byte
+			if msgRows.Scan(&raw) == nil {
+				var msg c.Message
+				if json.Unmarshal(raw, &msg) == nil && len(msg.Attachments) > 0 {
+					for _, att := range msg.Attachments {
+						if msg.DeletedAt != nil {
+							deletedMsgAtts[att.ID] = true
+						} else {
+							activeMsgAtts[att.ID] = true
+						}
+					}
+				}
+			}
+		}
+		msgRows.Close()
+	}
+
+	if v2Rows, err := s.DB.QueryContext(ctx, `SELECT id, conv FROM im_v2_attachments`); err == nil {
+		for v2Rows.Next() {
+			var attID, convID string
+			if v2Rows.Scan(&attID, &convID) == nil {
+				archived := v2Convs[convID]
+				if archived || (deletedMsgAtts[attID] && !activeMsgAtts[attID]) {
+					refs[attID] = StorageCategoryArchivedOrDeleted
+				} else {
+					refs[attID] = StorageCategoryActive
+				}
+			}
+		}
+		v2Rows.Close()
+	} else if !isTableMissingErr(err) {
+		return nil, err
+	}
+	return refs, nil
+}
+
+func (s *SQLBackend) DeleteAttachmentReferences(ctx context.Context, _ string, ids []string) error {
+	for _, attID := range ids {
+		if attID == "" {
+			continue
+		}
+		if _, err := s.DB.ExecContext(ctx, `DELETE FROM im_v2_attachments WHERE id=?`, attID); err != nil && !isTableMissingErr(err) {
+			return err
+		}
+		if _, err := s.DB.ExecContext(ctx, `DELETE FROM message_attachments WHERE id=?`, attID); err != nil && !isTableMissingErr(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SQLBackend) DumpDatabase(ctx context.Context, w io.Writer) error {
+	return DumpMySQL(ctx, s.DB, s.MySQLDSN, w)
 }
 
 func (s *SQLBackend) AppendAudit(ctx context.Context, entry AuditEntry) error {

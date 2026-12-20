@@ -4,12 +4,40 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
+
+var testConvNamePattern = regexp.MustCompile(`(?i)^(test|tmp|sandbox)[-_\s]`)
+
+func isTestConversationName(name *string) bool {
+	if name == nil {
+		return false
+	}
+	return testConvNamePattern.MatchString(strings.TrimSpace(*name))
+}
+
+func normalizeDMVisibility(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "public", "all":
+		return "public"
+	default:
+		return "private"
+	}
+}
+
+type memoryAPNsDelivery struct {
+	DeviceID  *string
+	Status    string
+	Detail    string
+	CreatedAt time.Time
+}
 
 type MemoryBackend struct {
 	mu                sync.Mutex
@@ -18,7 +46,12 @@ type MemoryBackend struct {
 	Invites           map[string][]Invite
 	InviteHashes      map[string]string
 	Channels          map[string][]ConversationSummary
+	ConversationFlags map[string]map[string]bool
 	Bots              map[string][]Bot
+	APNsConfigs       map[string]APNsStoredConfig
+	APNsDeliveries    map[string][]memoryAPNsDelivery
+	AttachmentRefs    map[string]map[string]string
+	DBHealth          *DBStatus
 	Audit             map[string][]AuditEvent
 	Settings          map[string]Settings
 	IsDeviceConnected func(string) bool
@@ -26,10 +59,18 @@ type MemoryBackend struct {
 
 func NewMemoryBackend() *MemoryBackend {
 	return &MemoryBackend{
-		Members: map[string][]AdminMember{}, Devices: map[string][]Device{},
-		Invites: map[string][]Invite{}, InviteHashes: map[string]string{},
-		Channels: map[string][]ConversationSummary{}, Bots: map[string][]Bot{},
-		Audit: map[string][]AuditEvent{}, Settings: map[string]Settings{},
+		Members:           map[string][]AdminMember{},
+		Devices:           map[string][]Device{},
+		Invites:           map[string][]Invite{},
+		InviteHashes:      map[string]string{},
+		Channels:          map[string][]ConversationSummary{},
+		ConversationFlags: map[string]map[string]bool{},
+		Bots:              map[string][]Bot{},
+		APNsConfigs:       map[string]APNsStoredConfig{},
+		APNsDeliveries:    map[string][]memoryAPNsDelivery{},
+		AttachmentRefs:    map[string]map[string]string{},
+		Audit:             map[string][]AuditEvent{},
+		Settings:          map[string]Settings{},
 	}
 }
 
@@ -68,10 +109,35 @@ func (m *MemoryBackend) ListDevices(_ context.Context, companyID, memberID strin
 	items := []Device{}
 	for _, device := range m.Devices[companyID] {
 		if device.MemberID == memberID {
+			device.Online = device.RevokedAt == nil && m.IsDeviceConnected != nil && m.IsDeviceConnected(device.ID)
 			items = append(items, device)
 		}
 	}
 	return items, nil
+}
+
+func (m *MemoryBackend) RenameDevice(_ context.Context, companyID, deviceID, label string) (Device, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	trimmed := strings.TrimSpace(label)
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > 80 {
+		return Device{}, ErrValidation
+	}
+	for i := range m.Devices[companyID] {
+		if m.Devices[companyID][i].ID == deviceID {
+			m.Devices[companyID][i].Label = trimmed
+			for j := range m.Bots[companyID] {
+				if m.Bots[companyID][j].HostDeviceID == deviceID {
+					m.Bots[companyID][j].HostLabel = trimmed
+					m.Bots[companyID][j].Member.HostLabel = &trimmed
+				}
+			}
+			dev := m.Devices[companyID][i]
+			dev.Online = dev.RevokedAt == nil && m.IsDeviceConnected != nil && m.IsDeviceConnected(dev.ID)
+			return dev, nil
+		}
+	}
+	return Device{}, ErrNotFound
 }
 
 func (m *MemoryBackend) RevokeDevice(_ context.Context, companyID, deviceID string) error {
@@ -224,10 +290,36 @@ func inviteStatus(invite Invite, now time.Time) string {
 	return "active"
 }
 
+func (m *MemoryBackend) decorateConversationLocked(companyID string, ch ConversationSummary) ConversationSummary {
+	if ch.MemberCount == 0 && len(ch.Members) > 0 {
+		ch.MemberCount = len(ch.Members)
+	}
+	if flags, ok := m.ConversationFlags[companyID]; ok {
+		if override, exists := flags[ch.ID]; exists {
+			ch.IsTest = override
+			return ch
+		}
+	}
+	if !ch.IsTest {
+		ch.IsTest = isTestConversationName(ch.Name)
+	}
+	return ch
+}
+
 func (m *MemoryBackend) ListChannels(_ context.Context, companyID, cursor string, limit int) ([]ConversationSummary, *string, error) {
+	return m.ListConversations(context.Background(), companyID, "channel", cursor, limit)
+}
+
+func (m *MemoryBackend) ListConversations(_ context.Context, companyID, kind, cursor string, limit int) ([]ConversationSummary, *string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	items := append([]ConversationSummary(nil), m.Channels[companyID]...)
+	items := make([]ConversationSummary, 0, len(m.Channels[companyID]))
+	for _, ch := range m.Channels[companyID] {
+		if kind != "" && kind != "all" && ch.Kind != kind {
+			continue
+		}
+		items = append(items, m.decorateConversationLocked(companyID, ch))
+	}
 	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
 	page, next := paginate(items, cursor, limit)
 	return page, next, nil
@@ -241,8 +333,8 @@ func (m *MemoryBackend) GetChannel(_ context.Context, companyID, channelID strin
 
 func (m *MemoryBackend) getChannelLocked(companyID, channelID string) (ConversationSummary, error) {
 	for _, channel := range m.Channels[companyID] {
-		if channel.ID == channelID && channel.Kind == "channel" {
-			return channel, nil
+		if channel.ID == channelID {
+			return m.decorateConversationLocked(companyID, channel), nil
 		}
 	}
 	return ConversationSummary{}, ErrNotFound
@@ -300,7 +392,14 @@ func (m *MemoryBackend) UpdateChannel(_ context.Context, companyID, channelID st
 		if req.Discoverable != nil {
 			channel.Discoverable = *req.Discoverable
 		}
-		return *channel, nil
+		if req.IsTest != nil {
+			if m.ConversationFlags[companyID] == nil {
+				m.ConversationFlags[companyID] = map[string]bool{}
+			}
+			m.ConversationFlags[companyID][channelID] = *req.IsTest
+			channel.IsTest = *req.IsTest
+		}
+		return m.decorateConversationLocked(companyID, *channel), nil
 	}
 	return ConversationSummary{}, ErrNotFound
 }
@@ -328,6 +427,9 @@ func (m *MemoryBackend) DeleteChannel(_ context.Context, companyID, channelID st
 	for i := range m.Channels[companyID] {
 		if m.Channels[companyID][i].ID == channelID {
 			m.Channels[companyID] = append(m.Channels[companyID][:i], m.Channels[companyID][i+1:]...)
+			if m.ConversationFlags[companyID] != nil {
+				delete(m.ConversationFlags[companyID], channelID)
+			}
 			return nil
 		}
 	}
@@ -404,9 +506,19 @@ func (m *MemoryBackend) channelMembersLocked(companyID string, memberIDs []strin
 func (m *MemoryBackend) ListBots(_ context.Context, companyID string) ([]Bot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	convCounts := map[string]int{}
+	for _, ch := range m.Channels[companyID] {
+		for _, member := range ch.Members {
+			convCounts[member.ID]++
+		}
+	}
 	bots := append([]Bot{}, m.Bots[companyID]...)
-	if m.IsDeviceConnected != nil {
-		for i := range bots {
+	for i := range bots {
+		bots[i].DMVisibility = normalizeDMVisibility(bots[i].DMVisibility)
+		if count, ok := convCounts[bots[i].Member.ID]; ok {
+			bots[i].ConversationCount = count
+		}
+		if m.IsDeviceConnected != nil {
 			presence := "offline"
 			if bots[i].HostDeviceID != "" && m.IsDeviceConnected(bots[i].HostDeviceID) {
 				presence = "online"
@@ -426,7 +538,9 @@ func (m *MemoryBackend) SetBotExternalChannels(_ context.Context, companyID, bot
 		if bot.Member.ID == botID {
 			bot.ExternalChannelsAllowed = allowed
 			bot.ExternalChannelsPending = true
-			return *bot, nil
+			out := *bot
+			out.DMVisibility = normalizeDMVisibility(out.DMVisibility)
+			return out, nil
 		}
 	}
 	return Bot{}, ErrNotFound
@@ -444,9 +558,131 @@ func (m *MemoryBackend) ConfirmBotExternalChannels(_ context.Context, companyID,
 			return Bot{}, ErrConflict
 		}
 		bot.ExternalChannelsPending = false
-		return *bot, nil
+		out := *bot
+		out.DMVisibility = normalizeDMVisibility(out.DMVisibility)
+		return out, nil
 	}
 	return Bot{}, ErrNotFound
+}
+
+func (m *MemoryBackend) SetBotDMVisibility(_ context.Context, companyID, botID, visibility string) (Bot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if visibility != "private" && visibility != "public" {
+		return Bot{}, ErrValidation
+	}
+	for i := range m.Bots[companyID] {
+		bot := &m.Bots[companyID][i]
+		if bot.Member.ID == botID {
+			bot.DMVisibility = visibility
+			out := *bot
+			count := 0
+			for _, ch := range m.Channels[companyID] {
+				for _, member := range ch.Members {
+					if member.ID == botID {
+						count++
+						break
+					}
+				}
+			}
+			if count > 0 {
+				out.ConversationCount = count
+			}
+			return out, nil
+		}
+	}
+	return Bot{}, ErrNotFound
+}
+
+func (m *MemoryBackend) GetAPNsConfig(_ context.Context, companyID string) (APNsStoredConfig, APNsStats24h, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cfg := m.APNsConfigs[companyID]
+	return cfg, m.apnsStats24hLocked(companyID), nil
+}
+
+func (m *MemoryBackend) UpsertAPNsConfig(_ context.Context, companyID string, cfg APNsStoredConfig) (APNsStoredConfig, APNsStats24h, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	cfg.Configured = true
+	cfg.UpdatedAt = &now
+	if len(cfg.P8KeyEnc) == 0 {
+		if existing, ok := m.APNsConfigs[companyID]; ok && len(existing.P8KeyEnc) > 0 {
+			cfg.P8KeyEnc = append([]byte(nil), existing.P8KeyEnc...)
+		}
+	} else {
+		cfg.P8KeyEnc = append([]byte(nil), cfg.P8KeyEnc...)
+	}
+	m.APNsConfigs[companyID] = cfg
+	return cfg, m.apnsStats24hLocked(companyID), nil
+}
+
+func (m *MemoryBackend) RecordAPNsDelivery(_ context.Context, companyID string, deviceID *string, status, detail string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.APNsDeliveries[companyID] = append(m.APNsDeliveries[companyID], memoryAPNsDelivery{
+		DeviceID:  deviceID,
+		Status:    status,
+		Detail:    detail,
+		CreatedAt: at.UTC(),
+	})
+	return nil
+}
+
+func (m *MemoryBackend) apnsStats24hLocked(companyID string) APNsStats24h {
+	cutoff := time.Now().UTC().Add(-24 * time.Hour)
+	var stats APNsStats24h
+	for _, d := range m.APNsDeliveries[companyID] {
+		if d.CreatedAt.Before(cutoff) {
+			continue
+		}
+		if d.Status == "sent" {
+			stats.Sent++
+		} else if d.Status == "failed" {
+			stats.Failed++
+		}
+	}
+	return stats
+}
+
+func (m *MemoryBackend) DBStatus(_ context.Context) DBStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.DBHealth != nil {
+		return *m.DBHealth
+	}
+	return DBStatus{Status: "ok", PingMs: 0, SizeBytes: 0}
+}
+
+func (m *MemoryBackend) AttachmentReferences(_ context.Context, companyID string) (map[string]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]string, len(m.AttachmentRefs[companyID]))
+	for k, v := range m.AttachmentRefs[companyID] {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (m *MemoryBackend) DeleteAttachmentReferences(_ context.Context, companyID string, ids []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	refs := m.AttachmentRefs[companyID]
+	if refs == nil {
+		return nil
+	}
+	for _, id := range ids {
+		delete(refs, id)
+	}
+	return nil
+}
+
+func (m *MemoryBackend) DumpDatabase(_ context.Context, w io.Writer) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, err := fmt.Fprintf(w, "-- Gian-IM Memory Store Snapshot\n-- Generated at %s\n-- Companies: %d\n", time.Now().UTC().Format(time.RFC3339), len(m.Members))
+	return err
 }
 
 func (m *MemoryBackend) AppendAudit(_ context.Context, entry AuditEntry) error {

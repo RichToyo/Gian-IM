@@ -309,6 +309,17 @@ func (s *Service) RevokeAll(ctx context.Context, auth *AuthContext) error {
 	return s.store.RevokeAll(ctx, auth.Identity.ID, s.Now())
 }
 
+func (s *Service) ChangePassword(ctx context.Context, auth *AuthContext, currentPassword, newPassword string) error {
+	if auth == nil || currentPassword == "" || !VerifyPassword(auth.Identity.PasswordHash, currentPassword) {
+		return ErrInvalidCredentials
+	}
+	hash, err := HashPassword(newPassword)
+	if err != nil {
+		return ErrValidation
+	}
+	return s.store.UpdatePassword(ctx, auth.Identity.ID, hash, auth.Session.ID, s.Now())
+}
+
 func (s *Service) VerifyTOTP(ctx context.Context, userID, code string) error {
 	identity, err := s.store.FindIdentityByID(ctx, userID)
 	if err != nil {

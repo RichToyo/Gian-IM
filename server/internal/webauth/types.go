@@ -149,6 +149,7 @@ type Store interface {
 	RotateSession(context.Context, string, Session, time.Time) error
 	RevokeSession(context.Context, string, time.Time) error
 	RevokeAll(context.Context, string, time.Time) error
+	UpdatePassword(context.Context, string, string, string, time.Time) error
 	RegenerateRecovery(context.Context, string, string, int64, []string, time.Time) error
 	InsertSecurityNotice(context.Context, string, string, string, time.Time) error
 	SecurityNotices(context.Context, string) ([]SecurityNotice, error)

@@ -23,6 +23,9 @@ type Config struct {
 	HeartbeatInterval     time.Duration
 	TrustProxyHeaders     bool
 	AttachmentRoot        string
+	BackupDir             string
+	BackupRetention       int
+	SecretKey             string
 	TrustedOrigins        []string
 	WebLocalDevHTTP       bool
 }
@@ -43,6 +46,9 @@ func LoadFromEnv() (*Config, error) {
 		HeartbeatInterval:     envDuration("GIAN_IM_WS_HEARTBEAT_INTERVAL", 25*time.Second),
 		TrustProxyHeaders:     envBool("GIAN_IM_TRUST_PROXY_HEADERS", false),
 		AttachmentRoot:        envString("GIAN_IM_ATTACHMENT_ROOT", "./data/attachments"),
+		BackupDir:             envString("GIAN_IM_BACKUP_DIR", "./data/backups"),
+		BackupRetention:       envInt("GIAN_IM_BACKUP_RETENTION", 14),
+		SecretKey:             strings.TrimSpace(os.Getenv("GIAN_IM_SECRET_KEY")),
 		TrustedOrigins:        strings.Split(envString("GIAN_IM_TRUSTED_ORIGINS", "https://gian-remote.fun"), ","),
 		WebLocalDevHTTP:       envBool("GIAN_IM_WEB_LOCAL_DEV_HTTP", false),
 	}
@@ -58,6 +64,9 @@ func LoadFromEnv() (*Config, error) {
 	}
 	if cfg.HeartbeatInterval < time.Second {
 		return nil, fmt.Errorf("GIAN_IM_WS_HEARTBEAT_INTERVAL must be at least 1s")
+	}
+	if cfg.BackupRetention <= 0 {
+		return nil, fmt.Errorf("GIAN_IM_BACKUP_RETENTION must be positive")
 	}
 	return cfg, nil
 }

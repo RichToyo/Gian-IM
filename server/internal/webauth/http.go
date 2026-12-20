@@ -30,10 +30,14 @@ func FromContext(ctx context.Context) (*AuthContext, bool) {
 // device/member pair and returns an unsubscribe cleanup callback.
 type WakeSubscriber func(deviceID, memberID string) (<-chan struct{}, func())
 
+// AuditFunc records security-sensitive auth events (never including secrets).
+type AuditFunc func(ctx context.Context, companyID, actorID, action, targetType, targetID, result, ip, userAgent string, changes map[string]any)
+
 type Handler struct {
 	service           *Service
 	upgrader          websocket.Upgrader
 	subscribeWake     WakeSubscriber
+	audit             AuditFunc
 	heartbeatInterval time.Duration
 }
 
@@ -48,6 +52,9 @@ func (h *Handler) Service() *Service { return h.service }
 
 // SetWakeSubscriber connects GET /v1/web/ws to an event hub for immediate wake pushes.
 func (h *Handler) SetWakeSubscriber(sub WakeSubscriber) { h.subscribeWake = sub }
+
+// SetAuditLogger attaches an optional audit log sink for auth mutations.
+func (h *Handler) SetAuditLogger(fn AuditFunc) { h.audit = fn }
 
 // SetHeartbeatInterval overrides the 25s WebSocket keepalive interval (for testing).
 func (h *Handler) SetHeartbeatInterval(d time.Duration) {
@@ -75,6 +82,7 @@ func (h *Handler) RegisterAuthRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/web/session/refresh", h.active(h.refresh))
 	mux.HandleFunc("POST /v1/web/auth/logout", h.authenticated(h.logout, true))
 	mux.HandleFunc("POST /v1/web/auth/revoke-all", h.active(h.revokeAll))
+	mux.HandleFunc("POST /v1/web/auth/password", h.active(h.changePassword))
 }
 func (h *Handler) RegisterSyncRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/web/events", h.active(h.events))
@@ -443,6 +451,30 @@ func (h *Handler) revokeAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.clearSessionCookie(w)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request) {
+	auth, _ := FromContext(r.Context())
+	var in struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	err := h.service.ChangePassword(r.Context(), auth, in.CurrentPassword, in.NewPassword)
+	result := "success"
+	if err != nil {
+		result = "failure"
+	}
+	if h.audit != nil {
+		h.audit(r.Context(), auth.Identity.Company.ID, auth.Identity.MemberID, "auth.password_changed", "member", auth.Identity.MemberID, result, clientIP(r, h.service.config.TrustProxy), r.UserAgent(), map[string]any{})
+	}
+	if err != nil {
+		serviceError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

@@ -430,6 +430,25 @@ func (m *MemoryStore) RevokeAll(_ context.Context, id string, now time.Time) err
 	}
 	return nil
 }
+func (m *MemoryStore) UpdatePassword(_ context.Context, id, passwordHash, keepSessionID string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	identity, ok := m.identities[id]
+	if !ok {
+		return ErrInvalidCredentials
+	}
+	identity.PasswordHash = passwordHash
+	m.identities[id] = identity
+	for key, session := range m.sessions {
+		if session.IdentityID == id && session.ID != keepSessionID && session.RevokedAt == nil {
+			revoked := now
+			session.RevokedAt = &revoked
+			m.sessions[key] = session
+		}
+	}
+	m.addNoticeLocked(id, "password_changed", "Web account password changed", now)
+	return nil
+}
 func (m *MemoryStore) RegenerateRecovery(_ context.Context, id, _ string, step int64, codes []string, now time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

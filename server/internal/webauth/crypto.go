@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
@@ -43,11 +44,15 @@ func HashPassword(password string) (string, error) {
 }
 
 func VerifyPassword(encoded, password string) bool {
+	trimmed := strings.TrimSpace(encoded)
+	if strings.HasPrefix(trimmed, "$2a$") || strings.HasPrefix(trimmed, "$2b$") || strings.HasPrefix(trimmed, "$2y$") {
+		return bcrypt.CompareHashAndPassword([]byte(trimmed), []byte(password)) == nil
+	}
 	var version int
 	var memory, timeCost uint32
 	var threads uint8
 	var salt64, key64 string
-	parts := strings.Split(encoded, "$")
+	parts := strings.Split(trimmed, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
 		return false
 	}

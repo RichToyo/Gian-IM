@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,6 +59,7 @@ type outboundFrame struct {
 type client struct {
 	deviceID  string
 	memberID  string
+	platform  model.DevicePlatform
 	conn      *websocket.Conn
 	send      chan outboundFrame
 	closedCh  chan struct{}
@@ -193,6 +195,41 @@ func (h *Hub) WakeSubscriberCount() int {
 		total += len(set)
 	}
 	return total
+}
+
+// ConnectionStats reports live WebSocket connection counts grouped by client type.
+type ConnectionStats struct {
+	Total int `json:"total"`
+	Hosts int `json:"hosts"`
+	IOS   int `json:"ios"`
+	Web   int `json:"web"`
+}
+
+// ConnectionStats returns the current active WebSocket connection counts.
+func (h *Hub) ConnectionStats() ConnectionStats {
+	if h == nil {
+		return ConnectionStats{}
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var stats ConnectionStats
+	for deviceID, set := range h.clients {
+		for c := range set {
+			switch {
+			case c.platform == model.DevicePlatformIOS:
+				stats.IOS++
+			case strings.HasPrefix(deviceID, "webdev_"):
+				stats.Web++
+			default:
+				stats.Hosts++
+			}
+		}
+	}
+	for _, set := range h.wakers {
+		stats.Web += len(set)
+	}
+	stats.Total = stats.Hosts + stats.IOS + stats.Web
+	return stats
 }
 
 // IsDeviceConnected reports whether deviceID currently has at least one active
@@ -383,6 +420,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, writeErr func(http
 	c := &client{
 		deviceID:  principal.Device.ID,
 		memberID:  principal.Member.ID,
+		platform:  principal.Device.Platform,
 		conn:      conn,
 		send:      make(chan outboundFrame, 1024),
 		closedCh:  make(chan struct{}),
