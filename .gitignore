@@ -1,4 +1,5 @@
 # Binaries
+/bin/
 /server/bin/
 /server/gian-im-server
 /server/gian-im-admin
